@@ -34,8 +34,8 @@ class AgentEvent(BaseModel):
 
 @runtime_checkable
 class Store(Protocol):
-    def create_run(self, report: BugReport) -> str:
-        """Create a run row (status 'running') and return its id."""
+    def create_run(self, report: BugReport, *, status: str = "running") -> str:
+        """Create a run row and return its id."""
         ...
 
     def record_event(self, event: AgentEvent) -> None:
@@ -63,17 +63,21 @@ class InMemoryStore:
         self.bisections: list[tuple[str, BisectionOutcome]] = []
         self.escalations: list[tuple[str, str, dict[str, object]]] = []
 
-    def create_run(self, report: BugReport) -> str:
+    def create_run(self, report: BugReport, *, status: str = "running") -> str:
         run_id = str(uuid.uuid4())
         self.runs[run_id] = {
             "repo": report.repo,
             "base_ref": report.base_ref,
             "source": report.source,
             "source_ref": report.source_ref,
-            "status": "running",
+            "status": status,
             "confidence": None,
         }
         return run_id
+
+    def set_status(self, run_id: str, status: str) -> None:
+        if run_id in self.runs:
+            self.runs[run_id]["status"] = status
 
     def record_event(self, event: AgentEvent) -> None:
         self.events.append(event)
@@ -108,3 +112,6 @@ class InMemoryStore:
             if rid == run_id:
                 return reason, report
         return None
+
+    def list_events(self, run_id: str) -> list[dict[str, object]]:
+        return [e.model_dump() for e in self.events if e.run_id == run_id]

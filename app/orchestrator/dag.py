@@ -88,10 +88,17 @@ class Orchestrator:
         self._max_repro_attempts = max_repro_attempts
 
     def run(self, report: BugReport, *, run_id: str | None = None) -> RunOutcome:
-        run_id = run_id or self._store.create_run(report)
+        if run_id is None:
+            run_id = self._store.create_run(report)
+        elif hasattr(self._store, "set_status"):
+            self._store.set_status(run_id, "running")
         run_usage = UsageTracker()
-        with active_usage_scope(run_usage):
-            outcome = self._run_body(run_id, report)
+        try:
+            with active_usage_scope(run_usage):
+                outcome = self._run_body(run_id, report)
+        except Exception:
+            self._store.finish_run(run_id, "failed", None)
+            raise
         return outcome.model_copy(
             update={
                 "total_tokens": run_usage.total_tokens,

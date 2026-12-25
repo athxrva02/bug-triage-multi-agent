@@ -7,13 +7,14 @@ for the audit trail.
 
 from __future__ import annotations
 
+import math
 import uuid
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.agents.types import BisectionOutcome, BugReport, Candidate
-from app.db.models import AgentEventRow, Bisection, Escalation, Patch, Run
+from app.agents.types import BisectionOutcome, BugReport, Candidate, DuplicateMatch
+from app.db.models import AgentEventRow, Bisection, Escalation, IssueEmbedding, Patch, Run
 from app.orchestrator.store import AgentEvent
 
 
@@ -23,7 +24,7 @@ class SqlStore:
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
 
-    def create_run(self, report: BugReport) -> str:
+    def create_run(self, report: BugReport, *, status: str = "running") -> str:
         run_id = uuid.uuid4()
         with self._session_factory() as session, session.begin():
             session.add(
@@ -33,10 +34,13 @@ class SqlStore:
                     base_ref=report.base_ref,
                     source=report.source,
                     source_ref=report.source_ref,
-                    status="running",
+                    status=status,
                 )
             )
         return str(run_id)
+
+    def set_status(self, run_id: str, status: str) -> None:
+        self._update_run(run_id, status=status)
 
     def record_event(self, event: AgentEvent) -> None:
         # INSERT only. Never UPDATE/DELETE: agent_events is the audit trail.
@@ -101,8 +105,12 @@ class SqlStore:
     # -- read accessors (used by the HTTP surface) --------------------------
 
     def get_run(self, run_id: str) -> dict[str, object] | None:
+        try:
+            uid = uuid.UUID(run_id)
+        except ValueError:
+            return None
         with self._session_factory() as session:
-            run = session.get(Run, uuid.UUID(run_id))
+            run = session.get(Run, uid)
             if run is None:
                 return None
             return {
@@ -117,13 +125,97 @@ class SqlStore:
             }
 
     def get_escalation(self, run_id: str) -> tuple[str, dict[str, object]] | None:
+        try:
+            uid = uuid.UUID(run_id)
+        except ValueError:
+            return None
         with self._session_factory() as session:
             row = (
                 session.query(Escalation)
-                .filter(Escalation.run_id == uuid.UUID(run_id))
+                .filter(Escalation.run_id == uid)
                 .order_by(Escalation.created_at.desc())
                 .first()
             )
             if row is None:
                 return None
             return row.reason, row.report
+
+    def list_events(self, run_id: str) -> list[dict[str, object]]:
+        try:
+            uid = uuid.UUID(run_id)
+        except ValueError:
+            return []
+        with self._session_factory() as session:
+            rows = (
+                session.query(AgentEventRow)
+                .filter(AgentEventRow.run_id == uid)
+                .order_by(AgentEventRow.id.asc())
+                .all()
+            )
+            return [
+                {
+                    "id": row.id,
+                    "run_id": str(row.run_id),
+                    "agent": row.agent,
+                    "phase": row.phase,
+                    "inputs": row.inputs or {},
+                    "outputs": row.outputs or {},
+                    "signals": row.signals or {},
+                    "model": row.model,
+                    "tokens": row.tokens,
+                    "duration_ms": row.duration_ms,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                }
+                for row in rows
+            ]
+
+    # -- pgvector issue similarity index (used by PgVectorDuplicateFinder) --
+
+    def search_similar(
+        self, repo: str, embedding: list[float], *, top_k: int = 5
+    ) -> list[DuplicateMatch]:
+        distance_col = IssueEmbedding.embedding.cosine_distance(embedding).label("distance")
+        stmt = (
+            select(IssueEmbedding.issue_ref, distance_col)
+            .where(IssueEmbedding.repo == repo)
+            .order_by(distance_col.asc())
+            .limit(top_k)
+        )
+        with self._session_factory() as session:
+            rows = session.execute(stmt).all()
+        matches: list[DuplicateMatch] = []
+        for issue_ref, distance in rows:
+            if distance is None:
+                continue
+            dist_f = float(distance)
+            if not math.isfinite(dist_f):
+                continue
+            matches.append(
+                DuplicateMatch(
+                    issue_ref=str(issue_ref),
+                    score=max(0.0, min(1.0, 1.0 - dist_f)),
+                )
+            )
+        return matches
+
+    def upsert_issue_embedding(
+        self, repo: str, issue_ref: str, title: str, embedding: list[float]
+    ) -> None:
+        with self._session_factory() as session, session.begin():
+            existing = (
+                session.query(IssueEmbedding)
+                .filter(IssueEmbedding.repo == repo, IssueEmbedding.issue_ref == issue_ref)
+                .first()
+            )
+            if existing is not None:
+                existing.title = title
+                existing.embedding = embedding
+            else:
+                session.add(
+                    IssueEmbedding(
+                        repo=repo,
+                        issue_ref=issue_ref,
+                        title=title,
+                        embedding=embedding,
+                    )
+                )
