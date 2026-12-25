@@ -50,8 +50,8 @@ _PYTHON_PROFILE = ExecutionProfile(
     language=Language.PYTHON,
     image="python:3.12-slim",
     build_cmd=["pip", "install", "-e", "."],
-    test_cmd=["pytest", "-q"],
-    lint_cmd=["ruff", "check", "."],
+    test_cmd=["pytest", "-q", "--ignore=repro_test.py"],
+    lint_cmd=["ruff", "check", "--extend-exclude=repro_test.py", "."],
     repro_filename="repro_test.py",
     _repro_template=("python", "{path}"),
 )

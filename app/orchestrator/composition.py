@@ -63,6 +63,8 @@ def _build_agents(settings: Settings) -> Agents:
             build_llm_client(agents.fix),
             build_llm_client(agents.selection),
             k=settings.fix.k,
+            max_repair_turns=settings.fix.max_repair_turns,
+            max_context_chars=settings.fix.max_context_chars,
         ),
         validation=ValidationAgent(LLMReviewer(build_llm_client(agents.reviewer))),
     )

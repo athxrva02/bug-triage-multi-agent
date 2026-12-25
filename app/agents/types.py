@@ -75,6 +75,8 @@ class BisectionOutcome(BaseModel):
     introducing_commit: str | None = None
     # Files touched by the introducing commit; folded into localization as a prior.
     introducing_files: list[str] = Field(default_factory=list)
+    # Bounded ``git show --stat --patch`` output for the introducing commit.
+    introducing_diff: str | None = None
     skip_ratio: float | None = None
     conclusive: bool = False
 

@@ -16,6 +16,8 @@ agents:
 
 fix:
   k: 4                      # candidate patches per run
+  max_repair_turns: 2       # iterative repair turns with error feedback per candidate
+  max_context_chars: 32000  # character budget for localized source + bisection context
 reproduction:
   n_runs: 5                 # determinism check runs
 bisection:

@@ -48,6 +48,8 @@ class AgentsConfig(BaseModel):
 
 class FixConfig(BaseModel):
     k: int = Field(default=4, ge=1)
+    max_repair_turns: int = Field(default=2, ge=0)
+    max_context_chars: int = Field(default=32_000, ge=1000)
 
 
 class ReproductionConfig(BaseModel):
