@@ -11,11 +11,14 @@ variable* (``api_key_env``) and resolves the value on demand.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 
 
 class ModelConfig(BaseModel):
@@ -68,11 +71,50 @@ class ConfidenceConfig(BaseModel):
     threshold: float = Field(default=0.7, ge=0.0, le=1.0)
 
 
+class SandboxSettings(BaseModel):
+    """Pluggable sandbox backend configuration.
+
+    - ``gvisor`` (default): local Docker with gVisor ``runsc`` runtime (Linux /
+      Colima-with-runsc). Never falls back to ``runc``.
+    - ``remote_microvm``: OS-agnostic remote Firecracker/gVisor microVM service
+      over HTTPS (no local Docker required; runs identically on macOS/Windows/Linux).
+    - ``docker_vm``: explicit opt-in for macOS/Windows desktop Docker VMs where
+      hardware VM isolation sits underneath hardened containers.
+    """
+
+    backend: Literal["gvisor", "remote_microvm", "docker_vm"] = "gvisor"
+    image: str = "python:3.12-slim"
+    runtime: str = "runsc"
+    cpu_limit: float = Field(default=2.0, gt=0)
+    mem_limit: str = "2g"
+    pids_limit: int = Field(default=512, gt=0)
+    timeout_seconds: int = Field(default=300, gt=0)
+    remote_endpoint: str | None = None
+    remote_api_key_env: str | None = None
+
+    @field_validator("remote_api_key_env")
+    @classmethod
+    def _validate_env_var_name(cls, v: str | None) -> str | None:
+        if v is not None and not _ENV_VAR_NAME_RE.match(v):
+            raise ValueError(
+                "remote_api_key_env must be an environment variable name (e.g. SANDBOX_API_KEY), "
+                "never a raw secret value"
+            )
+        return v
+
+    def resolve_remote_api_key(self) -> str | None:
+        """Read the remote microVM credential from env; never persisted in config."""
+        if self.remote_api_key_env is None:
+            return None
+        return os.environ.get(self.remote_api_key_env)
+
+
 class Settings(BaseModel):
     """Top-level application configuration."""
 
     database_url: str
     agents: AgentsConfig
+    sandbox: SandboxSettings = SandboxSettings()
     fix: FixConfig = FixConfig()
     reproduction: ReproductionConfig = ReproductionConfig()
     bisection: BisectionConfig = BisectionConfig()

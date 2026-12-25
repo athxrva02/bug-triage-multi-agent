@@ -56,7 +56,7 @@ flowchart LR
 
 | Layer | Location | Key Capabilities |
 |---|---|---|
-| Sandbox & Profiles | `app/sandbox/` | `Sandbox` protocol, hardened `GvisorSandbox` (`runsc`), Python & JVM (Maven/Gradle) execution profiles |
+| Sandbox & Profiles | `app/sandbox/` | `Sandbox` protocol, pluggable factory (`gvisor`, OS-agnostic `remote_microvm`, explicit `docker_vm`), Python & JVM (Maven/Gradle) execution profiles |
 | Triage & Dedup | `app/agents/triage.py` | Taxonomy classification, severity rules, `PgVectorDuplicateFinder` (cosine similarity + auto-indexing) |
 | Reproduction & Bisection | `app/agents/reproduction.py`, `app/agents/bisection.py` | N-run determinism check, regression probe, skip-aware `git bisect run` capturing `introducing_diff` |
 | Fault Localization & SBFL | `app/agents/localize.py`, `app/agents/sbfl.py`, `app/agents/coverage.py` | In-sandbox Python `coverage` + Java JaCoCo XML collectors, Ochiai ranking, `git ls-files` + `git grep` verification |
@@ -73,12 +73,22 @@ flowchart LR
 
 ```bash
 make setup      # create venv, install deps via uv, install pre-commit hooks
-make test       # fast deterministic unit suite (173 tests, offline, mocked providers)
+make test       # fast deterministic unit suite (179 tests, offline, mocked providers)
 make lint       # ruff check + ruff format --check
 make typecheck  # mypy --strict
 make migrate    # alembic upgrade head (requires DATABASE_URL)
 make run        # uvicorn app.orchestrator.main:app --reload
 ```
+
+### Pluggable Sandbox Backends (Platform-Agnostic)
+
+All untrusted execution goes through the `Sandbox` seam (`app/sandbox/interface.py`), selectable by config in `app/config/default.yaml` without changing agent code (never silently falling back to `runc`):
+
+| `sandbox.backend` | OS Support | Isolation Boundary |
+|---|---|---|
+| `gvisor` *(default)* | Linux (or macOS via Colima/Lima with `runsc`) | Docker + gVisor `runsc` user-space kernel (`--network=none`, `cap_drop=ALL`, RO rootfs, non-root `10001:10001`) |
+| `remote_microvm` | **macOS, Windows, Linux** *(no local Docker)* | Ephemeral remote Firecracker / gVisor microVM service over HTTPS (`remote_endpoint` + `remote_api_key_env`) |
+| `docker_vm` *(explicit opt-in)* | macOS / Windows desktop Docker VM | Desktop hypervisor VM + full container hardening (`--network=none`, `cap_drop=ALL`, RO rootfs, `no-new-privileges`, caps) |
 
 ### Configuration & Mixed Providers
 
@@ -202,7 +212,7 @@ uv run python -m app.eval.cli summarize \
 
 ## Testing Tiers
 
-- **`unit`** (`make test`): 173 deterministic, offline tests with mocked providers and fake sandboxes — runs under `pytest-randomly` to catch order dependence.
+- **`unit`** (`make test`): 179 deterministic, offline tests with mocked providers and fake sandboxes — runs under `pytest-randomly` to catch order dependence.
 - **`integration`** (`make test-int`): real Docker + gVisor (`runsc`) sandbox-escape tests, real Postgres + pgvector persistence tests, and live git-bisection acceptance tests (Linux only; skips cleanly if `runsc` is unavailable, never falls back to `runc`).
 - **`eval`** (`make eval`): SWE-bench Verified (Python) and Multi-SWE-bench (Java) benchmarks on demand.
 

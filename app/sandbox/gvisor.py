@@ -84,14 +84,21 @@ class GvisorSandbox:
             timed_out=timed_out,
         )
 
+    def _helper_create_kwargs(self, mode: str) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "command": ["true"],
+            "network_mode": "none",
+            "volumes": {self._volume_name: {"bind": self._config.workspace_dir, "mode": mode}},
+        }
+        if self._config.runtime is not None:
+            kwargs["runtime"] = self._config.runtime
+        return kwargs
+
     def read_file(self, path: str) -> bytes:
         """Read a file from the workspace via a short-lived helper container."""
         container = self._client.containers.create(
             self._config.image,
-            command=["true"],
-            runtime=self._config.runtime,
-            network_mode="none",
-            volumes={self._volume_name: {"bind": self._config.workspace_dir, "mode": "ro"}},
+            **self._helper_create_kwargs("ro"),
         )
         try:
             bits, _ = container.get_archive(self._abs(path))
@@ -109,10 +116,7 @@ class GvisorSandbox:
         """Write a file into the workspace via a short-lived helper container."""
         container = self._client.containers.create(
             self._config.image,
-            command=["true"],
-            runtime=self._config.runtime,
-            network_mode="none",
-            volumes={self._volume_name: {"bind": self._config.workspace_dir, "mode": "rw"}},
+            **self._helper_create_kwargs("rw"),
         )
         try:
             abs_path = PurePosixPath(self._abs(path))

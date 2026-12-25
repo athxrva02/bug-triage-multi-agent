@@ -36,9 +36,7 @@ from app.db.store import SqlStore
 from app.orchestrator.confidence import GateConfig
 from app.orchestrator.dag import Agents, Orchestrator, RunOutcome
 from app.providers.factory import build_embedding_provider, build_llm_client
-from app.sandbox.config import SandboxConfig
-from app.sandbox.gvisor import GvisorSandbox
-from app.sandbox.interface import Sandbox
+from app.sandbox.factory import build_sandbox_factory
 from app.sandbox.profiles import SandboxLanguageDetector
 from app.vcs.publisher import GitHubDraftPRPublisher, LocalDraftPRPublisher, PullRequestPublisher
 
@@ -110,11 +108,7 @@ def build_orchestrator(
         session_factory = sessionmaker(create_engine(settings.database_url))
     store = SqlStore(session_factory)
 
-    def sandbox_factory() -> Sandbox:
-        import docker  # local import so the module loads without Docker present
-
-        client = docker_client or docker.from_env()
-        return GvisorSandbox(SandboxConfig(), client)
+    sandbox_factory = build_sandbox_factory(settings.sandbox, docker_client=docker_client)
 
     return Orchestrator(
         agents=_build_agents(settings, vector_index=store),

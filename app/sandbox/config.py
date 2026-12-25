@@ -12,7 +12,7 @@ breaks the untrusted-code threat model described in the spec.
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 # Dedicated Docker network for the opt-in dependency-fetch step. It is a normal
 # bridge network (never ``host``); an allowlisted proxy is layered on top by the
@@ -23,8 +23,16 @@ FETCH_NETWORK = "sbx-fetch"
 class SandboxConfig(BaseModel):
     """Resource and isolation limits applied to every sandbox container."""
 
-    runtime: str = "runsc"
+    runtime: str | None = "runsc"
     image: str = "python:3.12-slim"
+
+    @field_validator("runtime")
+    @classmethod
+    def _forbid_runc(cls, v: str | None) -> str | None:
+        if v is not None and v.strip().lower() == "runc":
+            raise ValueError("runtime='runc' is forbidden by safety rail #1")
+        return v
+
     workspace_dir: str = "/workspace"
     # Non-root uid:gid inside the container. High, unprivileged, and stable.
     user: str = "10001:10001"
@@ -48,9 +56,8 @@ def build_run_kwargs(
     ``network`` opts the container into the restricted fetch network; it is off
     by default so untrusted build/test/repro code runs air-gapped.
     """
-    return {
+    kwargs: dict[str, object] = {
         "command": cmd,
-        "runtime": cfg.runtime,
         "network_mode": FETCH_NETWORK if network else "none",
         "cap_drop": ["ALL"],
         "security_opt": ["no-new-privileges"],
@@ -66,3 +73,6 @@ def build_run_kwargs(
         "tmpfs": {"/tmp": f"rw,noexec,nosuid,size={cfg.tmp_size}"},
         "detach": True,
     }
+    if cfg.runtime is not None:
+        kwargs["runtime"] = cfg.runtime
+    return kwargs

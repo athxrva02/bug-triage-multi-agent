@@ -51,8 +51,7 @@ from app.orchestrator.confidence import GateConfig
 from app.orchestrator.dag import Agents, Orchestrator, RunOutcome
 from app.orchestrator.store import InMemoryStore
 from app.providers.factory import build_llm_client
-from app.sandbox.config import SandboxConfig
-from app.sandbox.gvisor import GvisorSandbox
+from app.sandbox.factory import build_sandbox_factory
 from app.sandbox.interface import RunResult, Sandbox, Workspace
 from app.sandbox.profiles import SandboxLanguageDetector
 from app.vcs.publisher import LocalDraftPRPublisher, _validate_ref, _validate_repo
@@ -157,16 +156,22 @@ class CloningSandbox:
     def prepare(self, repo: str, ref: str) -> Workspace:
         safe_repo = _validate_repo(repo)
         safe_ref = _validate_ref(ref)
+        if safe_ref.startswith("-"):
+            raise ValueError(f"Invalid git ref: {ref!r}")
         ws = self._inner.prepare(safe_repo, safe_ref)
         url = shlex.quote(f"https://github.com/{safe_repo}.git")
         q_ref = shlex.quote(safe_ref)
+        # Skip cloning if the sandbox backend (e.g. remote_microvm) already cloned the repo.
         clone_cmd = (
+            f"if [ ! -d .git ]; then "
             f"git init -q && git remote add origin {url} "
             f"&& git fetch --depth=50 origin {q_ref} "
-            f"&& git checkout -q FETCH_HEAD"
+            f"&& git checkout -q FETCH_HEAD; "
+            f"fi"
         )
         res = self._inner.run(["sh", "-c", clone_cmd], timeout=300, network=True)
         if res.exit_code != 0:
+            self._inner.destroy()
             raise RuntimeError(
                 f"Failed to clone {safe_repo}@{safe_ref}: {res.stderr or res.stdout}"
             )
@@ -186,18 +191,22 @@ class CloningSandbox:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    import docker
-
-    docker_client = docker.from_env()
-    _assert_gvisor_available(docker_client)
-
     settings = load_settings(args.config)
+    docker_client: Any | None = None
+    if settings.sandbox.backend in {"gvisor", "docker_vm"}:
+        import docker
+
+        docker_client = docker.from_env()
+        if settings.sandbox.backend == "gvisor":
+            _assert_gvisor_available(docker_client)
+
+    base_factory = build_sandbox_factory(settings.sandbox, docker_client=docker_client)
     instances = load_instances(args.slice)
     store = InMemoryStore()
 
     def run_one(instance: Instance) -> RunOutcome:
         def sandbox_factory() -> Sandbox:
-            return CloningSandbox(GvisorSandbox(SandboxConfig(), docker_client))
+            return CloningSandbox(base_factory())
 
         agents_cfg = settings.agents
         agents = Agents(
