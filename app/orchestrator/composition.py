@@ -15,8 +15,9 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.agents.bisection import GitBisectionAgent
+from app.agents.coverage import ProfileCoverageCollector
 from app.agents.fix import LLMFixAgent
-from app.agents.localize import LLMLocalizeAgent, NullCoverageCollector
+from app.agents.localize import LLMLocalizeAgent
 from app.agents.regression import SandboxRegressionProbe
 from app.agents.reproduction import LLMReproSynthesizer, ReproductionAgent
 from app.agents.triage import RuleBasedTriageAgent, Taxonomy
@@ -58,7 +59,7 @@ def _build_agents(settings: Settings) -> Agents:
             max_skip_ratio=settings.bisection.max_skip_ratio,
             probe=SandboxRegressionProbe(),
         ),
-        localize=LLMLocalizeAgent(build_llm_client(agents.fix), NullCoverageCollector()),
+        localize=LLMLocalizeAgent(build_llm_client(agents.fix), ProfileCoverageCollector()),
         fix=LLMFixAgent(
             build_llm_client(agents.fix),
             build_llm_client(agents.selection),
