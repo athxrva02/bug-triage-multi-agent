@@ -27,6 +27,8 @@ class ModelConfig(BaseModel):
     model: str
     temperature: float = 0.2
     max_tokens: int = 2048
+    input_cost_per_1m: float | None = None
+    output_cost_per_1m: float | None = None
 
     def resolve_api_key(self) -> str | None:
         """Read the credential from the environment; never persisted in config."""

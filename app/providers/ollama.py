@@ -8,6 +8,8 @@ selects a different adapter, not an edit here.
 
 from __future__ import annotations
 
+import time
+
 import httpx
 
 from app.providers.base import Completion, Message
@@ -43,14 +45,17 @@ class OllamaProvider:
             "messages": [{"role": m.role, "content": m.content} for m in messages],
             "options": {"temperature": temperature, "num_predict": max_tokens},
         }
+        started = time.monotonic()
         response = self._client.post(f"{self._endpoint}/api/chat", json=payload)
         response.raise_for_status()
+        latency_ms = int((time.monotonic() - started) * 1000)
         data = response.json()
         return Completion(
             text=data["message"]["content"],
             model=data.get("model", model),
             prompt_tokens=data.get("prompt_eval_count"),
             completion_tokens=data.get("eval_count"),
+            latency_ms=latency_ms,
         )
 
     def embed(self, texts: list[str], *, model: str) -> list[list[float]]:
