@@ -230,3 +230,35 @@ def test_line_level_sbfl_uses_max_per_file_so_bisection_prior_still_dominates() 
     # Between SBFL files, src/real.py (max ochiai 1.0) must beat src/noisy.py (max ~0.707)
     real_loc = next(x for x in loc.locations if x.file == "src/real.py")
     assert real_loc.symbol == "line 42"
+
+
+def test_repo_tree_and_grep_prioritize_production_files_over_tests() -> None:
+    # Even with hundreds of alphabetically-earlier files, a keyword-matching
+    # production module (e.g. django/db/models/query.py) must survive tree truncation
+    # and appear before test matches in grep output.
+    filler = [f"pkg/aaa/mod_{i:03d}.py" for i in range(250)]
+    tracked = [*filler, "tests/test_bulk_create.py", "pkg/zzz/bulk_create.py"]
+    grep_out = (
+        "tests/test_bulk_create.py:10:def test_bulk_create():\n"
+        "pkg/zzz/bulk_create.py:42:def bulk_create(objs):\n"
+    )
+    provider = RecordingSearchProvider('{"files": ["pkg/zzz/bulk_create.py"]}')
+    sbx = RepoSandbox(tracked_files=tracked, grep_stdout=grep_out)
+    report = BugReport(
+        repo="octo/repo",
+        base_ref="v1",
+        source="manual",
+        title="bulk_create ignores batch_size",
+        body="Calling `bulk_create` ignores max_batch_size.",
+    )
+    agent = LLMLocalizeAgent(
+        LLMClient(provider, ModelConfig(provider="ollama", model="m")),
+        FakeCoverage(None),
+    )
+    loc = agent.localize(report, REPRO, NO_BISECTION, sbx)
+    assert loc.locations[0].file == "pkg/zzz/bulk_create.py"
+    user_prompt = provider.messages[0][1].content
+    assert "pkg/zzz/bulk_create.py" in user_prompt
+    assert user_prompt.index("pkg/zzz/bulk_create.py:42:") < user_prompt.index(
+        "tests/test_bulk_create.py:10:"
+    )

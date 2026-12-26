@@ -213,14 +213,20 @@ class LLMLocalizeAgent:
     def _grep_symbols(self, symbols: list[str], sandbox: Sandbox) -> str:
         if not symbols:
             return ""
-        cmd = ["git", "grep", "-n", "-I", "--max-count=5"]
+        cmd = ["git", "grep", "-n", "-I", "--max-count=8"]
         for sym in symbols:
             cmd.extend(["-e", sym])
         cmd.extend(["--", "*.py", "*.java"])
         res = sandbox.run(cmd, timeout=_GIT_TIMEOUT)
         if res.exit_code != 0 or not res.stdout.strip():
             return ""
-        text = res.stdout.strip()
+        lines = res.stdout.strip().splitlines()
+        # Put production source matches ahead of test files so large test suites
+        # never crowd out the target module inside the grep budget.
+        prod_lines = [ln for ln in lines if not _is_test_path(ln.split(":", 1)[0])]
+        test_lines = [ln for ln in lines if _is_test_path(ln.split(":", 1)[0])]
+        ordered = prod_lines + test_lines
+        text = "\n".join(ordered)
         if len(text) > _MAX_GREP_CHARS:
             return text[:_MAX_GREP_CHARS] + "\n... [truncated]"
         return text
@@ -237,7 +243,7 @@ class LLMLocalizeAgent:
         )
         symbols = _extract_search_symbols(report.title, report.body, repro.stack_trace)
         grep_hits = self._grep_symbols(symbols, sandbox) if repo_files else ""
-        tree_summary = _format_repo_tree(repo_files)
+        tree_summary = _format_repo_tree(repo_files, symbols=symbols)
 
         sections = [
             f"Repo: {report.repo}\nTitle: {report.title}\nReport:\n{report.body}",
@@ -289,19 +295,41 @@ def _extract_search_symbols(*texts: str) -> list[str]:
     return filtered[:_MAX_SEARCH_SYMBOLS]
 
 
-def _format_repo_tree(repo_files: set[str]) -> str:
+def _is_test_path(path: str) -> bool:
+    parts = [p.lower() for p in PurePosixPath(path).parts]
+    if any(p in {"tests", "test", "testing", "regrtest_data"} for p in parts[:-1]):
+        return True
+    name = parts[-1] if parts else ""
+    return name.startswith("test_") or name.endswith("_test.py") or name.endswith("Test.java")
+
+
+def _format_repo_tree(repo_files: set[str], *, symbols: list[str] | None = None) -> str:
     if not repo_files:
         return ""
-    filtered: list[str] = []
+    prod: list[str] = []
+    tests: list[str] = []
     for path in sorted(repo_files):
         parts = PurePosixPath(path).parts
         if any(part in _SKIP_DIRS for part in parts):
             continue
         if path.endswith((".py", ".java")):
-            filtered.append(path)
+            if _is_test_path(path):
+                tests.append(path)
+            else:
+                prod.append(path)
+
+    keywords = [s.lower() for s in (symbols or []) if len(s) >= 4]
+    if keywords:
+        matched = [p for p in prod if any(k in p.lower() for k in keywords)]
+        matched_set = set(matched)
+        rest = [p for p in prod if p not in matched_set]
+        ordered = matched + rest + tests
+    else:
+        ordered = prod + tests
+
     out: list[str] = []
     total = 0
-    for path in filtered:
+    for path in ordered:
         if total + len(path) + 1 > _MAX_TREE_CHARS:
             out.append("... [truncated]")
             break

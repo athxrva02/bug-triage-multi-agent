@@ -265,6 +265,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         instances = instances[: args.limit]
     store = InMemoryStore()
     results: list[EvalResult] = []
+    diagnostics: list[dict[str, Any]] = []
     total = len(instances)
 
     for idx, instance in enumerate(instances, start=1):
@@ -367,6 +368,32 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 escalation_reason=outcome.escalation_reason,
                 had_bisection_prior=_extract_bisection_prior(outcome),
             )
+            diag_entry: dict[str, Any] = {
+                "instance_id": instance.instance_id,
+                "status": outcome.status,
+                "resolved": resolved,
+                "confidence": outcome.confidence,
+                "escalation_reason": outcome.escalation_reason,
+                "candidate_diff": (
+                    outcome.selected_patch.diff[:4000] if outcome.selected_patch else ""
+                ),
+                "localized_files": [],
+                "repro_trace_tail": "",
+                "validation": None,
+            }
+            if outcome.report:
+                loc = outcome.report.get("localization")
+                if isinstance(loc, dict):
+                    diag_entry["localized_files"] = [
+                        item.get("file")
+                        for item in (loc.get("locations") or [])
+                        if isinstance(item, dict)
+                    ][:5]
+                rep = outcome.report.get("repro")
+                if isinstance(rep, dict):
+                    diag_entry["repro_trace_tail"] = str(rep.get("stack_trace") or "")[-1200:]
+                diag_entry["validation"] = outcome.report.get("validation")
+            diagnostics.append(diag_entry)
         except Exception as exc:
             ev = EvalResult(
                 instance_id=instance.instance_id,
@@ -377,6 +404,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 escalation_reason="crashed",
                 error=repr(exc),
             )
+            diagnostics.append(
+                {
+                    "instance_id": instance.instance_id,
+                    "status": "crashed",
+                    "resolved": False,
+                    "error": repr(exc),
+                }
+            )
         finally:
             if args.prune_images and image_name and docker_client is not None:
                 with contextlib.suppress(Exception):
@@ -385,6 +420,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         results.append(ev)
         # Flush incrementally after every instance so partial results survive timeouts.
         write_results_jsonl(results, args.out)
+        if getattr(args, "diagnostics_out", ""):
+            diag_path = Path(args.diagnostics_out)
+            diag_path.parent.mkdir(parents=True, exist_ok=True)
+            diag_path.write_text(
+                "\n".join(json.dumps(d) for d in diagnostics) + "\n", encoding="utf-8"
+            )
         conf_str = f"{ev.confidence:.2f}" if ev.confidence is not None else "n/a"
         print(
             f"[{idx}/{total}] {ev.instance_id} -> {ev.status} resolved={ev.resolved} "
@@ -454,6 +495,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remove each SWE-bench Docker image after scoring to keep runner disk usage bounded.",
     )
     p_run.add_argument("--limit", type=int, default=0, help="Optional cap on instances to run.")
+    p_run.add_argument(
+        "--diagnostics-out",
+        default="",
+        help="Optional path to write per-instance diagnostic traces (JSONL).",
+    )
     p_run.set_defaults(func=_cmd_run)
 
     p_pre = sub.add_parser("preflight", help="Verify LLM API key and model access in <5s.")

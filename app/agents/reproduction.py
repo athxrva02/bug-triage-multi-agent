@@ -73,6 +73,12 @@ def _extract_script(text: str) -> str | None:
     return script if script.strip() else None
 
 
+def _combine_output(stdout: str, stderr: str) -> str:
+    """Combine stdout and stderr so pytest tracebacks on stdout aren't masked by stderr warnings."""
+    parts = [part.strip() for part in (stdout, stderr) if part and part.strip()]
+    return "\n".join(parts)
+
+
 class ReproductionAgent:
     """Determinism-checked reproduction over N sandboxed runs."""
 
@@ -116,7 +122,7 @@ class ReproductionAgent:
             # A non-zero exit means the bug manifested (failing test / assertion).
             if result.exit_code != 0:
                 reproduced_count += 1
-                last_trace = result.stderr or result.stdout
+                last_trace = _combine_output(result.stdout, result.stderr)
 
         rate = reproduced_count / self._n_runs if self._n_runs else 0.0
         return Repro(
