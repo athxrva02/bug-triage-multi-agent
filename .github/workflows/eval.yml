@@ -84,6 +84,7 @@ jobs:
             --arch x86_64 \
             --prune-images \
             --out docs/benchmarks/results.jsonl \
+            --diagnostics-out eval_results/diagnostics.jsonl \
             --summary-out docs/benchmarks/SUMMARY.md \
             --svg-out docs/benchmarks/calibration.svg \
             --min-precision 0.90
@@ -102,4 +103,5 @@ jobs:
             docs/benchmarks/SUMMARY.md
             docs/benchmarks/calibration.svg
             docs/benchmarks/swebench_verified_slice.json
+            eval_results/diagnostics.jsonl
           retention-days: 90

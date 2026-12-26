@@ -98,3 +98,22 @@ def test_repro_script_is_written_into_sandbox() -> None:
     assert any(data == b"assert False" for data in sbx.written.values())
     assert repro.stack_trace  # captured from the failing run
     assert repro.language == Language.PYTHON
+
+
+def test_repro_preserves_pytest_stdout_when_stderr_has_warning() -> None:
+    class WarningSandbox(SequencedSandbox):
+        def run(self, cmd: list[str], timeout: int, *, network: bool = False) -> RunResult:
+            self.run_count += 1
+            return RunResult(
+                stdout="FAILED tests/test_x.py::test_bug\nAssertionError: 1 != 2\n",
+                stderr="DeprecationWarning: something old\n",
+                exit_code=1,
+                duration=0.05,
+                timed_out=False,
+            )
+
+    agent = ReproductionAgent(FixedSynth("assert False"), n_runs=1)
+    repro = agent.reproduce(REPORT, WarningSandbox([1]))
+    assert repro.reproduced is True
+    assert "AssertionError: 1 != 2" in repro.stack_trace
+    assert "DeprecationWarning" in repro.stack_trace

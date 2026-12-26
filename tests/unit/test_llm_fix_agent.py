@@ -450,6 +450,54 @@ def test_search_replace_handles_uniform_indent_shift_and_new_file() -> None:
     assert any(cmd[:3] == ["git", "add", "-N"] for cmd in sbx.commands)
 
 
+def test_symbol_and_pytest_tb_windowing_surfaces_deep_function_in_large_file() -> None:
+    # Build a 400-line Python module where the target function sits past line 320.
+    filler = "\n".join(f"def helper_{i}():\n    return {i}\n" for i in range(160))
+    target_fn = "\ndef compute_batch_limit(max_batch):\n    return max_batch + 1\n"
+    large_src = (filler + target_fn).encode("utf-8")
+    fix_reply = (
+        "FILE: src/big.py\n"
+        "<<<<<<< SEARCH\n"
+        "def compute_batch_limit(max_batch):\n"
+        "    return max_batch + 1\n"
+        "=======\n"
+        "def compute_batch_limit(max_batch):\n"
+        "    return max_batch\n"
+        ">>>>>>> REPLACE\n"
+    )
+    sbx = StatefulSandbox({"src/big.py": large_src}, repro_codes=[0], suite_code=0)
+    rec = RecordingProvider([fix_reply])
+    agent = LLMFixAgent(
+        LLMClient(rec, ModelConfig(provider="ollama", model="m")),
+        _client(["0"]),
+        k=1,
+        max_repair_turns=0,
+        max_context_chars=6_000,
+    )
+    report = BugReport(
+        repo="octo/repo",
+        base_ref="v1",
+        source="manual",
+        title="compute_batch_limit off by one",
+        body="`compute_batch_limit` returns max_batch + 1 instead of max_batch.",
+    )
+    # Pytest --tb=short format (no `File "...", line N`)
+    repro = Repro(
+        script="assert False",
+        language=Language.PYTHON,
+        reproduced=True,
+        reproduce_rate=1.0,
+        n_runs=1,
+        stack_trace="tests/test_big.py:12: in test_limit\nAssertionError: 11 != 10",
+    )
+    loc = Localization(locations=[FaultLocation(file="src/big.py", symbol=None, score=1.0)])
+    candidates = agent.generate_candidates(report, repro, loc, NO_BISECTION, sbx)
+    assert len(candidates) == 1
+    assert candidates[0].suite_passed is True
+    prompt = rec.calls[0][1].content
+    assert "def compute_batch_limit(max_batch):" in prompt
+
+
 def test_unified_diff_tampering_with_repro_file_is_rejected() -> None:
     tamper = (
         "```diff\n"

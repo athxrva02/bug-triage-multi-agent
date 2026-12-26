@@ -40,7 +40,29 @@ _FEEDBACK_TAIL_CHARS = 2_000
 _PERSISTENT_SANDBOX_FILES = ("bisect.sh", "bisect_log.txt")
 
 _PY_TRACE_RE = re.compile(r'File "([^"]+)", line (\d+)')
+_PYTEST_TRACE_RE = re.compile(r"(?:^|\s)([\w./-]+\.py):(\d+):")
 _JAVA_TRACE_RE = re.compile(r"at ([\w.$]+)\.[\w$<>]+\(([\w]+\.java):(\d+)\)")
+_BACKTICK_SYM_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_.]{2,60})`")
+_SNAKE_SYM_RE = re.compile(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b")
+_CAMEL_SYM_RE = re.compile(r"\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]+)\b")
+_NOISE_SYMS = frozenset(
+    {
+        "IndexError",
+        "ValueError",
+        "TypeError",
+        "KeyError",
+        "AttributeError",
+        "RuntimeError",
+        "AssertionError",
+        "ZeroDivisionError",
+        "FileNotFoundError",
+        "ImportError",
+        "ModuleNotFoundError",
+        "NotImplementedError",
+        "test_patch",
+        "repro_test",
+    }
+)
 _FILE_HEADER_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?(?:\*{0,2})FILE(?:\*{0,2})\s*:\s*(.+?)\s*$",
     re.IGNORECASE,
@@ -431,12 +453,12 @@ class LLMFixAgent:
             sandbox.write_file(profile.repro_filename, repro.script.encode("utf-8"))
         repro_res = sandbox.run(profile.repro_cmd(profile.repro_filename), timeout=_REPRO_TIMEOUT)
         if repro_res.exit_code != 0:
-            output = _tail(repro_res.stderr or repro_res.stdout)
+            output = _tail(_combine_io(repro_res.stdout, repro_res.stderr))
             return False, False, None, f"Reproduction still fails after patch:\n{output}"
 
         suite_res = sandbox.run(test_cmd, timeout=_SUITE_TIMEOUT)
         if suite_res.exit_code != 0:
-            output = _tail(suite_res.stderr or suite_res.stdout)
+            output = _tail(_combine_io(suite_res.stdout, suite_res.stderr))
             return True, False, False, f"Repro passed, but test suite failed:\n{output}"
 
         return True, True, True, ""
@@ -524,8 +546,15 @@ def _assemble_context(
     source_budget = max(2_000, max_context_chars - used_prefix)
 
     target_lines = _extract_trace_lines(repro.stack_trace, report.body)
+    search_symbols = _extract_context_symbols(
+        report.title, report.body, repro.stack_trace, repro.script
+    )
     files_section = _read_localized_sources(
-        localization, sandbox, target_lines=target_lines, budget=source_budget
+        localization,
+        sandbox,
+        target_lines=target_lines,
+        search_symbols=search_symbols,
+        budget=source_budget,
     )
 
     parts = [issue_text]
@@ -568,11 +597,71 @@ def _extract_trace_lines(*texts: str) -> dict[str, list[int]]:
         for path, line_str in _PY_TRACE_RE.findall(text):
             norm = _strip_workspace_prefix(path)
             hits.setdefault(norm, []).append(int(line_str))
+        for path, line_str in _PYTEST_TRACE_RE.findall(text):
+            norm = _strip_workspace_prefix(path)
+            hits.setdefault(norm, []).append(int(line_str))
         for fqcn, java_file, line_str in _JAVA_TRACE_RE.findall(text):
             pkg = "/".join(fqcn.split(".")[:-1])
             norm = f"{pkg}/{java_file}" if pkg else java_file
             hits.setdefault(norm, []).append(int(line_str))
     return hits
+
+
+def _extract_context_symbols(*texts: str, limit: int = 12) -> list[str]:
+    joined = "\n".join(texts)
+    raw_candidates: list[str] = []
+    for tok in _BACKTICK_SYM_RE.findall(joined):
+        raw_candidates.append(tok.split(".")[-1])
+    raw_candidates.extend(_SNAKE_SYM_RE.findall(joined))
+    raw_candidates.extend(_CAMEL_SYM_RE.findall(joined))
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for sym in raw_candidates:
+        if (
+            len(sym) < 4
+            or sym in seen
+            or sym in _NOISE_SYMS
+            or sym.startswith(("__", "test_"))
+            or sym.endswith("_test")
+        ):
+            continue
+        seen.add(sym)
+        out.append(sym)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _find_symbol_lines(path: str, text: str, symbols: list[str], *, limit: int = 4) -> list[int]:
+    """Locate AST def/class or mention line numbers for bug-report symbols in a large file."""
+    if not symbols:
+        return []
+    sym_lower = [s.lower() for s in symbols]
+    hits: list[int] = []
+
+    if path.endswith(".py"):
+        try:
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                    name_l = node.name.lower()
+                    if any(s == name_l or s in name_l for s in sym_lower):
+                        hits.append(node.lineno)
+        except SyntaxError:
+            pass
+
+    if len(hits) < limit:
+        for idx, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            low = stripped.lower()
+            if any(s in low for s in sym_lower) and not any(abs(idx - prev) < 25 for prev in hits):
+                hits.append(idx)
+                if len(hits) >= limit:
+                    break
+    return sorted(set(hits))[:limit]
 
 
 def _matching_lines(file_path: str, trace_lines: dict[str, list[int]]) -> list[int]:
@@ -593,6 +682,7 @@ def _read_localized_sources(
     sandbox: Sandbox,
     *,
     target_lines: dict[str, list[int]],
+    search_symbols: list[str] | None = None,
     budget: int,
 ) -> str:
     locations = localization.locations[:_MAX_LOCALIZED_FILES]
@@ -613,9 +703,12 @@ def _read_localized_sources(
         slots_left = max(1, len(locations) - i)
         share = min(remaining, max(2_000, remaining // slots_left))
         if i < 2:
-            share = min(remaining, max(share, min(8_000, remaining)))
+            share = min(remaining, max(share, min(10_000, remaining)))
 
         lines_for_file = _matching_lines(loc.file, target_lines)
+        if search_symbols:
+            sym_lines = _find_symbol_lines(loc.file, text, search_symbols)
+            lines_for_file = sorted(set(lines_for_file + sym_lines))
         snippet = _format_source_snippet(loc.file, text, lines_for_file, share)
         sections.append(snippet)
         remaining -= len(snippet)
@@ -1034,6 +1127,11 @@ def _truncate_head_tail(text: str, *, head: int, tail: int) -> str:
     if len(text) <= head + tail:
         return text
     return f"{text[:head]}\n... [truncated] ...\n{text[-tail:]}"
+
+
+def _combine_io(stdout: str, stderr: str) -> str:
+    parts = [p.strip() for p in (stdout, stderr) if p and p.strip()]
+    return "\n".join(parts)
 
 
 def _tail(text: str, limit: int = _FEEDBACK_TAIL_CHARS) -> str:
