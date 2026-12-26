@@ -75,7 +75,7 @@ flowchart LR
 
 ```bash
 make setup      # create venv, install deps via uv, install pre-commit hooks
-make test       # fast deterministic unit suite (182 tests, offline, mocked providers)
+make test       # fast deterministic unit suite (195 tests, offline, mocked providers)
 make lint       # ruff check + ruff format --check
 make typecheck  # mypy --strict
 make migrate    # alembic upgrade head (requires DATABASE_URL)
@@ -189,27 +189,44 @@ When a hard gate fails (e.g., a candidate fixes the repro but breaks an existing
 
 ## Benchmarks & Calibration (SWE-bench Verified)
 
-> **Policy:** No fabricated or extrapolated metrics are committed to this repository. Every published metric must be generated directly from a logged JSONL run artifact (`docs/benchmarks/results.jsonl`) produced under real Linux + gVisor (`runsc`) isolation.
+> **Policy:** No fabricated or extrapolated metrics are committed to this repository. Every metric below is generated verbatim from a logged JSONL run artifact ([`docs/benchmarks/results.jsonl`](docs/benchmarks/results.jsonl)) produced under real Linux + gVisor (`runsc`) isolation on GitHub Actions.
 
-### Reproducing the 40-Instance Stratified SWE-bench Verified Evaluation
+### Baseline Run (Groq Free Tier, 10-Instance Stratified Slice under Real gVisor)
 
-A deterministic, repo-stratified 40-instance slice across all 12 SWE-bench Verified repositories is committed at [`docs/benchmarks/swebench_verified_slice.json`](docs/benchmarks/swebench_verified_slice.json) (`seed=42`). Run it on Linux (`scripts/setup_linux_gvisor.sh`), macOS with Colima+gVisor (`scripts/setup_macos_colima_gvisor.sh`), or anywhere via `sandbox.backend: remote_microvm`:
+Executed via [`.github/workflows/eval.yml`](.github/workflows/eval.yml) (run `51925861777`, [`app/config/eval_groq.yaml`](app/config/eval_groq.yaml), `openai/gpt-oss-120b` fix/selection + `openai/gpt-oss-20b` localize/review, `k=1`, `max_repair_turns=1`, `max_context_chars=14000`, `seed=42`, official `swebench/sweb.eval.x86_64.*` Docker images inside `--runtime=runsc --network=none`):
+
+| Metric | Value | Source |
+|---|---:|---|
+| Instances evaluated | **10** (10 distinct repos) | [`swebench_verified_slice_10.json`](docs/benchmarks/swebench_verified_slice_10.json) |
+| Infrastructure crashes | **0 / 10 (0.0%)** | [`SUMMARY.md`](docs/benchmarks/SUMMARY.md) |
+| Deterministic reproduction rate | **10 / 10 (100.0%)** | [`SUMMARY.md`](docs/benchmarks/SUMMARY.md) |
+| Patch apply rate | **4 / 10 (40.0%)** | [`SUMMARY.md`](docs/benchmarks/SUMMARY.md) |
+| False-positive Draft PRs opened | **0 / 10 (0.0%)** | Hard gates safely escalated all 10 |
+| Ground-truth resolve rate (`pass@1`) | **0 / 10 (0.0%)** | [`results.jsonl`](docs/benchmarks/results.jsonl) |
+| Median wall-clock duration | **69.7 s / instance** | [`SUMMARY.md`](docs/benchmarks/SUMMARY.md) |
+| Mean tokens / run | **13,900** (`$0.0000` free tier) | [`SUMMARY.md`](docs/benchmarks/SUMMARY.md) |
+
+![Autofix Precision vs. Recall Calibration Curve](docs/benchmarks/calibration.svg)
+
+#### Honest Failure-Mode Analysis (from Logged Traces)
+- **Safety gate precision held at 0% false-positive Draft PRs:** On all 4 applied patches (including `pallets__flask-5014` at composite `0.82`, which passed `repro_after_patch` but failed a regression check), the hard gates (`repro_after_patch`, `regression`) caught the failures and routed cleanly to escalation rather than opening a broken Draft PR.
+- **Groq free-tier TPM/TPD ceiling (8k TPM / 200k TPD):** Staying within Groq's 8,000 TPM free tier required capping `max_context_chars` at 14k–16k with `k=1`, causing 6/10 large-file instances (`no_candidate`) to miss deep functions before symbol-ranked AST windowing landed (PR #6–#9).
+- **Air-gapped sandbox vs. legacy network tests:** On `psf__requests-1766` (verified in follow-up trace `51934973891`), the pipeline localized `requests/auth.py` #1 and synthesized the exact 1-line RFC fix (`reviewer_verdict=1.0`), but `test_requests.py` attempts live outbound HTTP requests to `httpbin.org`, which our `--network=none` rail intentionally blocks.
+
+### Reproducing or Scaling to the Full 40-Instance Stratified Slice
+
+A deterministic, repo-stratified 40-instance slice across all 12 SWE-bench Verified repositories is committed at [`docs/benchmarks/swebench_verified_slice.json`](docs/benchmarks/swebench_verified_slice.json) (`seed=42`). Trigger a 10–40 instance run directly in GitHub Actions (**Actions -> SWE-bench Verified Evaluation (gVisor) -> Run workflow**) with a higher-TPM provider key (`GROQ_API_KEY` Developer tier, `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `OPENROUTER_API_KEY`), or run locally on Linux / macOS Colima+gVisor:
 
 ```bash
 # 1. Provision gVisor on Linux (or ./scripts/setup_macos_colima_gvisor.sh on macOS)
 ./scripts/setup_linux_gvisor.sh
 
 # 2. Fetch the 40-instance stratified slice & run the full pipeline + calibration
-export GEMINI_API_KEY=...   # or OPENAI_API_KEY / ANTHROPIC_API_KEY
-./scripts/run_eval.sh eval_results/swebench_verified_40.jsonl app/config/default.yaml
+export GEMINI_API_KEY=...   # or GROQ_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY
+./scripts/run_eval.sh eval_results/swebench_verified_40.jsonl app/config/eval_gemini.yaml
 ```
 
-The CLI outputs three reproducible artifacts under `docs/benchmarks/`:
-- `results.jsonl` — per-instance `status`, `confidence`, `resolved`, `reproduced`, `patch_applied`, `duration_s`, `tokens`, `cost_usd`, `escalation_reason`, and `had_bisection_prior`.
-- `SUMMARY.md` — headline KPIs (repro rate, apply rate, `pass@1` resolve rate, cost per run & cost per resolved bug), resolve rate split by bisection prior, confidence threshold sweep table, and failure-mode taxonomy.
-- `calibration.svg` — autofix precision vs. recall curve across confidence thresholds with the precision-prioritized operating point (`min_precision=0.90`).
-
-You can also regenerate `SUMMARY.md` and `calibration.svg` offline from any saved JSONL log:
+Regenerate `SUMMARY.md` and `calibration.svg` offline from any saved JSONL log:
 
 ```bash
 uv run python -m app.eval.cli summarize \
@@ -222,9 +239,9 @@ uv run python -m app.eval.cli summarize \
 
 ## Testing Tiers
 
-- **`unit`** (`make test`): 182 deterministic, offline tests with mocked providers and fake sandboxes — runs under `pytest-randomly` to catch order dependence.
-- **`integration`** (`make test-int`): real Docker + gVisor (`runsc`) sandbox-escape tests, real Postgres + pgvector persistence tests, and live git-bisection acceptance tests (automated in [`.github/workflows/ci.yml`](.github/workflows/ci.yml); skips cleanly if `runsc` is unavailable, never falls back to `runc`).
-- **`eval`** (`make eval`): SWE-bench Verified (Python) and Multi-SWE-bench (Java) benchmarks on demand.
+- **`unit`** (`make test`): 195 deterministic, offline tests with mocked providers and fake sandboxes — runs under `pytest-randomly` to catch order dependence.
+- **`integration`** (`make test-int`): 10 real Docker + gVisor (`runsc`) sandbox-escape & persistence tests, real Postgres + `pgvector` persistence tests, and live git-bisection acceptance tests (automated in [`.github/workflows/ci.yml`](.github/workflows/ci.yml); skips cleanly if `runsc` is unavailable, never falls back to `runc`).
+- **`eval`** (`make eval`): SWE-bench Verified (Python, official Docker images under gVisor) and Multi-SWE-bench (Java) benchmarks on demand via [`.github/workflows/eval.yml`](.github/workflows/eval.yml).
 
 ## References
 

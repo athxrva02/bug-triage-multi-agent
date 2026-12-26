@@ -513,6 +513,21 @@ def test_parse_search_replace_strips_line_annotations_and_accepts_bare_path() ->
     assert [b.file for b in blocks] == ["src/flask/blueprints.py", "src/flask/app.py"]
 
 
+def test_find_symbol_lines_ranks_exact_deep_definition_above_early_mentions() -> None:
+    from app.agents.fix import _find_symbol_lines
+
+    # 10 early helper mentions of 'batch_size' must not crowd out an exact deep 'def bulk_create'.
+    early = "\n\n".join(
+        f"def early_{i}(batch_size=None):\n    x = batch_size\n" + "    pass\n" * 28
+        for i in range(6)
+    )
+    deep = "\ndef bulk_create(self, objs, batch_size=None):\n    return batch_size\n"
+    src = early + deep
+    deep_line = src.splitlines().index("def bulk_create(self, objs, batch_size=None):") + 1
+    found = _find_symbol_lines("django/db/models/query.py", src, ["bulk_create", "batch_size"])
+    assert deep_line in found
+
+
 def test_unified_diff_tampering_with_repro_file_is_rejected() -> None:
     tamper = (
         "```diff\n"
