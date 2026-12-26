@@ -1018,8 +1018,9 @@ def _reindent_lines(lines: list[str], old_prefix: str, new_prefix: str) -> list[
 
 
 def _strip_workspace_prefix(path: str) -> str:
-    if path.startswith("/workspace/"):
-        return path[len("/workspace/") :]
+    for prefix in ("/workspace/", "/testbed/"):
+        if path.startswith(prefix):
+            return path[len(prefix) :]
     return path
 
 

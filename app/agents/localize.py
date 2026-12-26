@@ -325,8 +325,10 @@ def _resolve_repo_path(raw: str, repo_files: set[str]) -> str | None:
     if not repo_files:
         return None
     cleaned = raw.strip().strip("`\"'")
-    if cleaned.startswith("/workspace/"):
-        cleaned = cleaned[len("/workspace/") :]
+    for prefix in ("/workspace/", "/testbed/"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :]
+            break
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     if cleaned in repo_files:

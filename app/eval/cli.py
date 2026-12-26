@@ -1,11 +1,12 @@
 """CLI entrypoint for reproducible SWE-bench evaluation & calibration.
 
 Usage:
-  python -m app.eval.cli slice --input full.jsonl --n 40 --seed 42 \\
+  python -m app.eval.cli slice --hf-dataset princeton-nlp/SWE-bench_Verified --n 40 --seed 42 \\
       --manifest-out docs/benchmarks/swebench_verified_slice.json \\
       --jsonl-out eval_results/swebench_verified_40.jsonl
   python -m app.eval.cli run --slice eval_results/swebench_verified_40.jsonl \\
-      --config app/config/default.yaml --out docs/benchmarks/results.jsonl
+      --config app/config/eval_gemini.yaml --swebench-images --prune-images \\
+      --out docs/benchmarks/results.jsonl
   python -m app.eval.cli summarize --results docs/benchmarks/results.jsonl \\
       --summary-out docs/benchmarks/SUMMARY.md --svg-out docs/benchmarks/calibration.svg
 """
@@ -13,10 +14,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import random
 import shlex
+import sys
+import time
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -36,15 +41,23 @@ from app.eval.report import (
     render_summary_markdown,
 )
 from app.eval.runner import (
+    EvalResult,
+    _extract_bisection_prior,
+    _extract_patch_applied,
+    _extract_reproduced,
     load_results_jsonl,
-    run_slice,
     write_results_jsonl,
 )
 from app.eval.swebench import (
     Instance,
     InstanceReproSynthesizer,
+    SwebenchImageSandbox,
+    SwebenchReproSynthesizer,
+    build_regression_command,
     fetch_hf_swebench_instances,
     load_instances,
+    score_swebench_patch,
+    swebench_docker_image,
     to_bug_report,
 )
 from app.orchestrator.composition import _DEFAULT_TAXONOMY
@@ -56,6 +69,14 @@ from app.sandbox.factory import build_sandbox_factory
 from app.sandbox.interface import RunResult, Sandbox, Workspace
 from app.sandbox.profiles import SandboxLanguageDetector
 from app.vcs.publisher import LocalDraftPRPublisher, _validate_ref, _validate_repo
+
+_SWEBENCH_LINT_CMD = [
+    "sh",
+    "-c",
+    "if command -v ruff >/dev/null 2>&1; then "
+    "ruff check --extend-exclude=repro_test.py .; "
+    "else python -m compileall -q .; fi",
+]
 
 
 def stratified_sample(instances: list[Instance], *, n: int, seed: int = 42) -> list[Instance]:
@@ -202,62 +223,152 @@ class CloningSandbox:
 def _cmd_run(args: argparse.Namespace) -> int:
     settings = load_settings(args.config)
     docker_client: Any | None = None
-    if settings.sandbox.backend in {"gvisor", "docker_vm"}:
+    if args.swebench_images or settings.sandbox.backend in {"gvisor", "docker_vm"}:
         import docker
 
         docker_client = docker.from_env()
         if settings.sandbox.backend == "gvisor":
             _assert_gvisor_available(docker_client)
 
-    base_factory = build_sandbox_factory(settings.sandbox, docker_client=docker_client)
+    base_factory = (
+        None
+        if args.swebench_images
+        else build_sandbox_factory(settings.sandbox, docker_client=docker_client)
+    )
     instances = load_instances(args.slice)
+    if args.limit > 0:
+        instances = instances[: args.limit]
     store = InMemoryStore()
+    results: list[EvalResult] = []
+    total = len(instances)
 
-    def run_one(instance: Instance) -> RunOutcome:
-        def sandbox_factory() -> Sandbox:
-            return CloningSandbox(base_factory())
+    for idx, instance in enumerate(instances, start=1):
+        started = time.monotonic()
+        image_name: str | None = None
+        sandbox_factory: Callable[[], Sandbox]
+        if args.swebench_images:
+            image_name = swebench_docker_image(instance.instance_id, arch=args.arch)
+            runtime = settings.sandbox.runtime if settings.sandbox.backend == "gvisor" else None
 
-        agents_cfg = settings.agents
-        agents = Agents(
-            triage=RuleBasedTriageAgent(_DEFAULT_TAXONOMY),
-            reproduction=ReproductionAgent(
-                InstanceReproSynthesizer(instance),
-                settings.reproduction.n_runs,
-                detector=SandboxLanguageDetector(),
-            ),
-            bisection=GitBisectionAgent(
-                max_skip_ratio=settings.bisection.max_skip_ratio,
-                probe=SandboxRegressionProbe(),
-            ),
-            localize=LLMLocalizeAgent(
-                build_llm_client(agents_cfg.fix),
-                ProfileCoverageCollector(),
-            ),
-            fix=LLMFixAgent(
-                build_llm_client(agents_cfg.fix),
-                build_llm_client(agents_cfg.selection),
-                k=settings.fix.k,
-                max_repair_turns=settings.fix.max_repair_turns,
-                max_context_chars=settings.fix.max_context_chars,
-            ),
-            validation=ValidationAgent(LLMReviewer(build_llm_client(agents_cfg.reviewer))),
+            def _make_swebench(img: str = image_name, rt: str | None = runtime) -> Sandbox:
+                return SwebenchImageSandbox(
+                    image=img,
+                    docker_client=docker_client,
+                    runtime=rt,
+                    cpu_limit=settings.sandbox.cpu_limit,
+                    mem_limit=settings.sandbox.mem_limit,
+                    timeout_seconds=settings.sandbox.timeout_seconds,
+                    prune_image_on_destroy=False,
+                )
+
+            sandbox_factory = _make_swebench
+            repro_synth = SwebenchReproSynthesizer(instance)
+            reg_cmd = build_regression_command(instance)
+            lint_cmd = _SWEBENCH_LINT_CMD
+        else:
+            assert base_factory is not None
+
+            def _make_cloning(bf: Callable[[], Sandbox] = base_factory) -> Sandbox:
+                return CloningSandbox(bf())
+
+            sandbox_factory = _make_cloning
+            repro_synth = InstanceReproSynthesizer(instance)  # type: ignore[assignment]
+            reg_cmd = None
+            lint_cmd = None
+
+        try:
+            agents_cfg = settings.agents
+            agents = Agents(
+                triage=RuleBasedTriageAgent(_DEFAULT_TAXONOMY),
+                reproduction=ReproductionAgent(
+                    repro_synth,
+                    settings.reproduction.n_runs,
+                    detector=SandboxLanguageDetector(),
+                ),
+                bisection=GitBisectionAgent(
+                    max_skip_ratio=settings.bisection.max_skip_ratio,
+                    probe=SandboxRegressionProbe(),
+                ),
+                localize=LLMLocalizeAgent(
+                    build_llm_client(agents_cfg.reproduction),
+                    ProfileCoverageCollector(),
+                ),
+                fix=LLMFixAgent(
+                    build_llm_client(agents_cfg.fix),
+                    build_llm_client(agents_cfg.selection),
+                    k=settings.fix.k,
+                    max_repair_turns=settings.fix.max_repair_turns,
+                    max_context_chars=settings.fix.max_context_chars,
+                    test_cmd=reg_cmd,
+                ),
+                validation=ValidationAgent(
+                    LLMReviewer(build_llm_client(agents_cfg.reviewer)),
+                    test_cmd=reg_cmd,
+                    lint_cmd=lint_cmd,
+                ),
+            )
+            orch = Orchestrator(
+                agents=agents,
+                sandbox_factory=sandbox_factory,
+                store=store,
+                publisher=LocalDraftPRPublisher(),
+                threshold=settings.confidence.threshold,
+                gate_config=GateConfig(),
+            )
+            outcome: RunOutcome = orch.run(to_bug_report(instance))
+            duration = time.monotonic() - started
+            resolved = False
+            if outcome.selected_patch is not None and outcome.selected_patch.diff.strip():
+                if args.swebench_images:
+                    resolved = score_swebench_patch(
+                        instance, outcome.selected_patch.diff, sandbox_factory
+                    )
+                else:
+                    resolved = bool(
+                        outcome.status == "draft_pr"
+                        and outcome.selected_patch.repro_passed
+                        and outcome.selected_patch.regression_free
+                    )
+            ev = EvalResult(
+                instance_id=instance.instance_id,
+                status=outcome.status,
+                confidence=outcome.confidence,
+                resolved=resolved,
+                reproduced=_extract_reproduced(outcome),
+                patch_applied=_extract_patch_applied(outcome),
+                duration_s=duration,
+                tokens=outcome.total_tokens,
+                cost_usd=outcome.cost_usd,
+                escalation_reason=outcome.escalation_reason,
+                had_bisection_prior=_extract_bisection_prior(outcome),
+            )
+        except Exception as exc:
+            ev = EvalResult(
+                instance_id=instance.instance_id,
+                status="crashed",
+                confidence=None,
+                resolved=False,
+                duration_s=time.monotonic() - started,
+                escalation_reason="crashed",
+                error=repr(exc),
+            )
+        finally:
+            if args.prune_images and image_name and docker_client is not None:
+                with contextlib.suppress(Exception):
+                    docker_client.images.remove(image_name, force=True)
+
+        results.append(ev)
+        # Flush incrementally after every instance so partial results survive timeouts.
+        write_results_jsonl(results, args.out)
+        conf_str = f"{ev.confidence:.2f}" if ev.confidence is not None else "n/a"
+        print(
+            f"[{idx}/{total}] {ev.instance_id} -> {ev.status} resolved={ev.resolved} "
+            f"conf={conf_str} duration={ev.duration_s:.1f}s cost=${ev.cost_usd:.4f} "
+            f"reason={ev.escalation_reason or '-'}",
+            file=sys.stderr,
+            flush=True,
         )
-        orch = Orchestrator(
-            agents=agents,
-            sandbox_factory=sandbox_factory,
-            store=store,
-            publisher=LocalDraftPRPublisher(),
-            threshold=settings.confidence.threshold,
-            gate_config=GateConfig(),
-        )
-        return orch.run(to_bug_report(instance))
 
-    def scorer(instance: Instance, outcome: RunOutcome) -> bool:
-        patch = outcome.selected_patch
-        return bool(patch and patch.repro_passed and patch.regression_free)
-
-    report = run_slice(instances, run_one, scorer)
-    write_results_jsonl(report.results, args.out)
     summarize_args = argparse.Namespace(
         results=args.out,
         summary_out=args.summary_out,
@@ -291,7 +402,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_slice.add_argument("--jsonl-out", default="", help="Optional path to write sampled JSONL.")
     p_slice.set_defaults(func=_cmd_slice)
 
-    p_run = sub.add_parser("run", help="Run evaluation slice inside gVisor sandboxes.")
+    p_run = sub.add_parser("run", help="Run evaluation slice inside hardened sandboxes.")
     p_run.add_argument("--slice", required=True, help="Input slice JSONL path.")
     p_run.add_argument("--config", default="app/config/default.yaml", help="Settings YAML path.")
     p_run.add_argument("--out", default="docs/benchmarks/results.jsonl", help="Output JSONL path.")
@@ -306,6 +417,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output SVG calibration plot path.",
     )
     p_run.add_argument("--min-precision", type=float, default=0.90)
+    p_run.add_argument(
+        "--swebench-images",
+        action="store_true",
+        help="Use official per-instance swebench/sweb.eval.<arch>.<id>:latest Docker images.",
+    )
+    p_run.add_argument("--arch", default="x86_64", choices=["x86_64", "arm64"])
+    p_run.add_argument(
+        "--prune-images",
+        action="store_true",
+        help="Remove each SWE-bench Docker image after scoring to keep runner disk usage bounded.",
+    )
+    p_run.add_argument("--limit", type=int, default=0, help="Optional cap on instances to run.")
     p_run.set_defaults(func=_cmd_run)
 
     p_sum = sub.add_parser("summarize", help="Generate SUMMARY.md and calibration.svg from JSONL.")

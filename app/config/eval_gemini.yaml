@@ -1,0 +1,61 @@
+# Gemini evaluation configuration for SWE-bench Verified (gVisor sandbox).
+# Uses Gemini 2.5 Pro for patch generation/selection and Gemini 2.5 Flash for
+# fast localization/review/reproduction. Credentials come from GEMINI_API_KEY
+# in the environment — never stored in this file.
+database_url: postgresql+psycopg://localhost:5432/triage
+
+agents:
+  triage:
+    provider: gemini
+    model: "gemini-2.5-flash"
+    api_key_env: GEMINI_API_KEY
+    temperature: 0.1
+    max_tokens: 1024
+  reproduction:
+    provider: gemini
+    model: "gemini-2.5-flash"
+    api_key_env: GEMINI_API_KEY
+    temperature: 0.1
+    max_tokens: 2048
+  fix:
+    provider: gemini
+    model: "gemini-2.5-pro"
+    api_key_env: GEMINI_API_KEY
+    temperature: 0.2
+    max_tokens: 4096
+  selection:
+    provider: gemini
+    model: "gemini-2.5-pro"
+    api_key_env: GEMINI_API_KEY
+    temperature: 0.1
+    max_tokens: 512
+  reviewer:
+    provider: gemini
+    model: "gemini-2.5-flash"
+    api_key_env: GEMINI_API_KEY
+    temperature: 0.1
+    max_tokens: 512
+  embedding:
+    provider: gemini
+    model: "text-embedding-004"
+    api_key_env: GEMINI_API_KEY
+
+sandbox:
+  backend: gvisor
+  image: "python:3.12-slim"
+  runtime: "runsc"
+  cpu_limit: 2.0
+  mem_limit: "4g"
+  pids_limit: 512
+  timeout_seconds: 300
+
+fix:
+  k: 2
+  max_repair_turns: 2
+  max_context_chars: 32000
+reproduction:
+  n_runs: 2
+bisection:
+  max_skip_ratio: 0.5
+confidence:
+  threshold: 0.7
