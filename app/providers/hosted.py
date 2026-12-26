@@ -46,6 +46,8 @@ def _post_with_retry(
             continue
 
         if response.status_code in _RETRYABLE_STATUS and attempt < max_retries:
+            if response.status_code == 429 and _is_daily_quota_exhausted(response):
+                response.raise_for_status()
             delay = _retry_delay(response, base_backoff * (2**attempt))
             sleep_fn(delay)
             continue
@@ -78,6 +80,20 @@ def _parse_duration_seconds(raw: str) -> float | None:
         elif unit == "m":
             total += val * 60.0
     return total
+
+
+def _is_daily_quota_exhausted(response: httpx.Response) -> bool:
+    """Return True when a 429 indicates an exhausted daily quota (TPD/RPD) rather than TPM."""
+    retry_after = response.headers.get("Retry-After")
+    if retry_after is not None:
+        parsed = _parse_duration_seconds(retry_after)
+        if parsed is not None and parsed > 180.0:
+            return True
+    body = (response.text or "").lower()
+    return any(
+        marker in body
+        for marker in ("tokens per day", "requests per day", "(tpd)", "(rpd)", "daily limit")
+    )
 
 
 def _retry_delay(response: httpx.Response, default: float) -> float:

@@ -67,6 +67,8 @@ _FILE_HEADER_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?(?:\*{0,2})FILE(?:\*{0,2})\s*:\s*(.+?)\s*$",
     re.IGNORECASE,
 )
+_BARE_FILE_LINE_RE = re.compile(r"^\s*(?:#{1,6}\s*)?[`*]*([\w./-]+\.[A-Za-z0-9]{1,8})[`*]*\s*$")
+_HEADER_ANNOTATION_RE = re.compile(r"\s*\((?:lines\s+[^)]+|head)\)\s*$", re.IGNORECASE)
 _SEARCH_START_RE = re.compile(r"^<{7}\s*SEARCH\s*$")
 _SEARCH_SEP_RE = re.compile(r"^={7}\s*$")
 _REPLACE_END_RE = re.compile(r"^>{7}\s*REPLACE\s*$")
@@ -243,6 +245,7 @@ class LLMFixAgent:
         self._max_repair_turns = max_repair_turns
         self._max_context_chars = max_context_chars
         self._test_cmd_override = test_cmd
+        self.last_feedback: str = ""
 
     def generate_candidates(
         self,
@@ -298,6 +301,8 @@ class LLMFixAgent:
             candidate, applied, feedback = self._evaluate_response(
                 response_text, repro, sandbox, profile, test_cmd, keep_files
             )
+            if feedback:
+                self.last_feedback = feedback
             if candidate is not None:
                 rank = (
                     int(bool(candidate.suite_passed)),
@@ -842,11 +847,26 @@ def parse_search_replace_blocks(text: str) -> list[SearchReplaceBlock]:
     while i < n:
         header = _FILE_HEADER_RE.match(lines[i])
         if header:
-            current_file = header.group(1).strip()
+            cleaned = _HEADER_ANNOTATION_RE.sub("", header.group(1).strip()).strip()
+            current_file = cleaned
             i += 1
             continue
 
-        if _SEARCH_START_RE.match(lines[i]) and current_file is not None:
+        if _SEARCH_START_RE.match(lines[i]):
+            # Check up to 3 preceding lines for a bare path header if 'FILE:' was omitted.
+            for back in range(i - 1, max(-1, i - 4), -1):
+                prev = lines[back].strip()
+                if not prev or prev.startswith("```"):
+                    continue
+                if _FILE_HEADER_RE.match(prev):
+                    break
+                bare = _BARE_FILE_LINE_RE.match(prev)
+                if bare:
+                    current_file = bare.group(1).strip()
+                break
+            if current_file is None:
+                i += 1
+                continue
             i += 1
             search_lines: list[str] = []
             while i < n and not _SEARCH_SEP_RE.match(lines[i]):

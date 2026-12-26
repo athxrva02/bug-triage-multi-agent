@@ -232,15 +232,17 @@ class SwebenchReproSynthesizer:
             "            f.write(TEST_PATCH + ('\\n' if not TEST_PATCH.endswith('\\n') else ''))\n"
             "            patch_file = f.name\n"
             "        chk = subprocess.run(['git', 'apply', '--check', patch_file], "
-            "capture_output=True)\n"
+            "stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
             "        if chk.returncode == 0:\n"
-            "            res = subprocess.run(['git', 'apply', patch_file], capture_output=True)\n"
+            "            res = subprocess.run(['git', 'apply', patch_file], "
+            "stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
             "            applied = res.returncode == 0\n"
             "    proc = subprocess.run(CMD)\n"
             "    sys.exit(proc.returncode)\n"
             "finally:\n"
             "    if applied and TOUCHED:\n"
-            "        subprocess.run(['git', 'checkout', '--', *TOUCHED], capture_output=True)\n"
+            "        subprocess.run(['git', 'checkout', '--', *TOUCHED], "
+            "stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
         )
 
 

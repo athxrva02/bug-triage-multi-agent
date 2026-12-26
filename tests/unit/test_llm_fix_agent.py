@@ -498,6 +498,21 @@ def test_symbol_and_pytest_tb_windowing_surfaces_deep_function_in_large_file() -
     assert "def compute_batch_limit(max_batch):" in prompt
 
 
+def test_parse_search_replace_strips_line_annotations_and_accepts_bare_path() -> None:
+    from app.agents.fix import parse_search_replace_blocks
+
+    reply = (
+        "### File: src/flask/blueprints.py (lines 1-120 of 500)\n"
+        "<<<<<<< SEARCH\nold()\n=======\nnew()\n>>>>>>> REPLACE\n\n"
+        "src/flask/app.py\n"
+        "```python\n"
+        "<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE\n"
+        "```\n"
+    )
+    blocks = parse_search_replace_blocks(reply)
+    assert [b.file for b in blocks] == ["src/flask/blueprints.py", "src/flask/app.py"]
+
+
 def test_unified_diff_tampering_with_repro_file_is_rejected() -> None:
     tamper = (
         "```diff\n"

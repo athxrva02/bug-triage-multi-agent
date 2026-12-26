@@ -210,6 +210,7 @@ class Orchestrator:
                         gate=decision,
                     ),
                     confidence=decision.composite,
+                    selected_patch=selected,
                 )
 
             # --- Draft PR --------------------------------------------------
@@ -329,6 +330,7 @@ class Orchestrator:
         report: dict[str, object],
         *,
         confidence: float | None = None,
+        selected_patch: Candidate | None = None,
     ) -> RunOutcome:
         self._store.save_escalation(run_id, reason, report)
         self._store.finish_run(run_id, "escalated", confidence)
@@ -337,5 +339,6 @@ class Orchestrator:
             status="escalated",
             confidence=confidence,
             escalation_reason=reason,
+            selected_patch=selected_patch,
             report=report,
         )
