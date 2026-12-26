@@ -13,6 +13,7 @@ mounts the Docker socket.
 from __future__ import annotations
 
 import base64
+import contextlib
 import time
 import uuid
 from pathlib import PurePosixPath
@@ -24,7 +25,8 @@ from app.sandbox.config import SandboxConfig, build_run_kwargs
 from app.sandbox.interface import RunResult, Workspace
 
 _FILE_IO_TIMEOUT = 60
-_B64_CHUNK_CHARS = 48_000
+_B64_CHUNK_CHARS = 64_000
+_ANCHOR_CMD = ["sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600; done"]
 
 
 class GvisorSandbox:
@@ -46,6 +48,7 @@ class GvisorSandbox:
         self._run_id = run_id or uuid.uuid4().hex[:12]
         self._volume_name = f"sbx-workspace-{self._run_id}"
         self._workspace: Workspace | None = None
+        self._anchor: Any | None = None
 
     def prepare(self, repo: str, ref: str) -> Workspace:
         """Create the isolated workspace volume for ``repo`` at ``ref``.
@@ -54,6 +57,12 @@ class GvisorSandbox:
         unprivileged sandbox user (``config.user``, mode ``0755``) so non-root
         gVisor containers can write strictly inside the workspace without
         running any root init container or relaxing rootfs read-only isolation.
+
+        Also starts a minimal, hardened sleep-only anchor container holding the
+        volume mounted for the lifetime of the sandbox. Docker unmounts (and
+        destroys) ``type=tmpfs`` local volumes when the active container count
+        drops to zero; the anchor keeps the mount alive across ephemeral
+        ``run()`` containers until :meth:`destroy` tears both down.
         """
         uid, gid = self._parse_user_ids()
         try:
@@ -68,8 +77,41 @@ class GvisorSandbox:
             )
         except Exception:
             self._client.volumes.create(name=self._volume_name)
+
+        anchor_cfg = self._config.model_copy(
+            update={
+                "cpu_limit": min(self._config.cpu_limit, 0.25),
+                "mem_limit": "128m",
+                "pids_limit": min(self._config.pids_limit, 16),
+            }
+        )
+        anchor_kwargs = build_run_kwargs(
+            anchor_cfg,
+            _ANCHOR_CMD,
+            workspace_volume=self._volume_name,
+            network=False,
+        )
+        anchor_kwargs["labels"] = {
+            "sbx.role": "workspace-anchor",
+            "sbx.run_id": self._run_id,
+        }
+        try:
+            self._anchor = self._run_container(anchor_kwargs)
+        except Exception:
+            self.destroy()
+            raise
+
         self._workspace = Workspace(repo=repo, ref=ref, volume=self._volume_name)
         return self._workspace
+
+    def _run_container(self, kwargs: dict[str, Any]) -> Any:
+        try:
+            return self._client.containers.run(self._config.image, **kwargs)
+        except Exception as exc:
+            if type(exc).__name__ == "ImageNotFound" and hasattr(self._client, "images"):
+                self._client.images.pull(self._config.image)
+                return self._client.containers.run(self._config.image, **kwargs)
+            raise
 
     def run(
         self,
@@ -87,7 +129,7 @@ class GvisorSandbox:
         )
         kwargs = build_run_kwargs(cfg, cmd, workspace_volume=self._volume_name, network=network)
         started = time.monotonic()
-        container = self._client.containers.run(self._config.image, **kwargs)
+        container = self._run_container(kwargs)
         timed_out = False
         try:
             result = container.wait(timeout=timeout)
@@ -156,7 +198,11 @@ class GvisorSandbox:
                 raise OSError(f"Failed to write {path!r}: {res.stderr or res.stdout}")
 
     def destroy(self) -> None:
-        """Remove the workspace volume. Containers are removed per-run already."""
+        """Remove the anchor container and workspace volume."""
+        if self._anchor is not None:
+            with contextlib.suppress(Exception):
+                self._anchor.remove(force=True)
+            self._anchor = None
         try:
             self._client.volumes.get(self._volume_name).remove(force=True)
         except AttributeError:

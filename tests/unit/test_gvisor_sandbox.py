@@ -54,9 +54,14 @@ class FakeContainers:
     def __init__(self, container: FakeContainer) -> None:
         self._container = container
         self.run_calls: list[dict[str, Any]] = []
+        self.anchor_container: FakeContainer | None = None
 
     def run(self, image: str, **kwargs: Any) -> FakeContainer:
         self.run_calls.append({"image": image, **kwargs})
+        labels = kwargs.get("labels") or {}
+        if labels.get("sbx.role") == "workspace-anchor":
+            self.anchor_container = FakeContainer()
+            return self.anchor_container
         return self._container
 
 
@@ -81,10 +86,18 @@ def client() -> FakeDockerClient:
     return FakeDockerClient(FakeContainer(exit_code=0, stdout=b"ok\n", stderr=b"warn\n"))
 
 
-def test_prepare_creates_a_workspace_volume(client: FakeDockerClient) -> None:
+def test_prepare_creates_volume_and_hardened_anchor(client: FakeDockerClient) -> None:
     sbx = GvisorSandbox(SandboxConfig(), client)
     sbx.prepare("octo/repo", "abc123")
     assert len(client.volumes.created) == 1
+    assert client.containers.anchor_container is not None
+    assert client.containers.anchor_container.removed is False
+    anchor_call = client.containers.run_calls[0]
+    assert anchor_call["runtime"] == "runsc"
+    assert anchor_call["network_mode"] == "none"
+    assert anchor_call["cap_drop"] == ["ALL"]
+    assert anchor_call["read_only"] is True
+    assert anchor_call["labels"]["sbx.role"] == "workspace-anchor"
 
 
 def test_run_launches_container_with_hardening(client: FakeDockerClient) -> None:
@@ -137,10 +150,12 @@ def test_timeout_marks_timed_out_and_stops_container() -> None:
     assert container.removed is True
 
 
-def test_destroy_removes_the_workspace_volume(client: FakeDockerClient) -> None:
+def test_destroy_removes_anchor_and_workspace_volume(client: FakeDockerClient) -> None:
     sbx = GvisorSandbox(SandboxConfig(), client)
     sbx.prepare("octo/repo", "abc123")
     sbx.destroy()
+    assert client.containers.anchor_container is not None
+    assert client.containers.anchor_container.removed is True
     assert client.volumes.created[0].removed is True
 
 
