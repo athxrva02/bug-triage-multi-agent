@@ -12,17 +12,43 @@ mounts the Docker socket.
 
 from __future__ import annotations
 
-import io
-import tarfile
+import base64
+import contextlib
+import os
+import shutil
+import sys
+import tempfile
 import time
 import uuid
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import requests
 
 from app.sandbox.config import SandboxConfig, build_run_kwargs
 from app.sandbox.interface import RunResult, Workspace
+
+_FILE_IO_TIMEOUT = 60
+_B64_CHUNK_CHARS = 64_000
+_DEFAULT_GIT_ENV: dict[str, str] = {
+    "GIT_CONFIG_COUNT": "1",
+    "GIT_CONFIG_KEY_0": "safe.directory",
+    "GIT_CONFIG_VALUE_0": "*",
+}
+
+
+def _workspace_parent_dir() -> Path:
+    """Return a host directory reachable by the Docker daemon for workspace bind mounts."""
+    override = os.environ.get("SANDBOX_WORKSPACE_ROOT")
+    if override:
+        base = Path(override)
+    elif sys.platform == "darwin":
+        # Colima and Docker Desktop share $HOME into the Linux VM, whereas /var/folders may not be.
+        base = Path.home() / ".cache" / "bug-triage-sbx"
+    else:
+        base = Path(tempfile.gettempdir()) / "bug-triage-sbx"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
 
 
 class GvisorSandbox:
@@ -43,48 +69,54 @@ class GvisorSandbox:
         self._client = docker_client
         self._run_id = run_id or uuid.uuid4().hex[:12]
         self._volume_name = f"sbx-workspace-{self._run_id}"
+        self._host_dir: Path | None = None
         self._workspace: Workspace | None = None
 
     def prepare(self, repo: str, ref: str) -> Workspace:
-        """Create the isolated workspace volume for ``repo`` at ``ref``.
+        """Create the isolated persistent workspace directory for ``repo`` at ``ref``.
 
-        Provisions a size-capped tmpfs-backed Docker volume owned by the
-        unprivileged sandbox user (``config.user``, mode ``0755``) so non-root
-        gVisor containers can write strictly inside ``/workspace`` without
-        running any root init container or relaxing rootfs read-only isolation.
+        Creates a dedicated per-sandbox host directory with world-writable mode
+        (``0777``) and bind-mounts it at ``config.workspace_dir`` for every
+        ephemeral ``runsc`` container. This persists files cleanly across
+        ephemeral containers (unlike Docker ``type=tmpfs`` volumes, which Linux
+        unmounts and wipes when zero containers hold them) without ever running
+        a root init container or relaxing rootfs read-only isolation.
         """
-        uid, gid = self._parse_user_ids()
-        try:
-            self._client.volumes.create(
-                name=self._volume_name,
-                driver="local",
-                driver_opts={
-                    "type": "tmpfs",
-                    "device": "tmpfs",
-                    "o": f"size=2g,uid={uid},gid={gid},mode=0755",
-                },
-            )
-        except Exception:
-            self._client.volumes.create(name=self._volume_name)
+        parent = _workspace_parent_dir()
+        ws_path = Path(tempfile.mkdtemp(prefix=f"sbx-ws-{self._run_id}-", dir=parent))
+        ws_path.chmod(0o777)
+        self._host_dir = ws_path
+        self._volume_name = str(ws_path)
         self._workspace = Workspace(repo=repo, ref=ref, volume=self._volume_name)
         return self._workspace
 
-    def _create_container(self, **kwargs: Any) -> Any:
+    def _run_container(self, kwargs: dict[str, Any]) -> Any:
         try:
-            return self._client.containers.create(self._config.image, **kwargs)
+            return self._client.containers.run(self._config.image, **kwargs)
         except Exception as exc:
             if type(exc).__name__ == "ImageNotFound" and hasattr(self._client, "images"):
                 self._client.images.pull(self._config.image)
-                return self._client.containers.create(self._config.image, **kwargs)
+                return self._client.containers.run(self._config.image, **kwargs)
             raise
 
-    def run(self, cmd: list[str], timeout: int, *, network: bool = False) -> RunResult:
+    def run(
+        self,
+        cmd: list[str],
+        timeout: int,
+        *,
+        network: bool = False,
+        extra_env: dict[str, str] | None = None,
+    ) -> RunResult:
         """Execute ``cmd`` in a fresh hardened container; destroy it afterwards."""
-        kwargs = build_run_kwargs(
-            self._config, cmd, workspace_volume=self._volume_name, network=network
-        )
+        merged_env = dict(self._config.env)
+        if "GIT_CONFIG_COUNT" not in merged_env:
+            merged_env.update(_DEFAULT_GIT_ENV)
+        if extra_env:
+            merged_env.update(extra_env)
+        cfg = self._config.model_copy(update={"env": merged_env})
+        kwargs = build_run_kwargs(cfg, cmd, workspace_volume=self._volume_name, network=network)
         started = time.monotonic()
-        container = self._client.containers.run(self._config.image, **kwargs)
+        container = self._run_container(kwargs)
         timed_out = False
         try:
             result = container.wait(timeout=timeout)
@@ -106,68 +138,72 @@ class GvisorSandbox:
             timed_out=timed_out,
         )
 
-    def _helper_create_kwargs(self, mode: str) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {
-            "command": ["true"],
-            "network_mode": "none",
-            "volumes": {self._volume_name: {"bind": self._config.workspace_dir, "mode": mode}},
-        }
-        if self._config.runtime is not None:
-            kwargs["runtime"] = self._config.runtime
-        return kwargs
-
     def read_file(self, path: str) -> bytes:
-        """Read a file from the workspace via a short-lived helper container."""
-        container = self._create_container(**self._helper_create_kwargs("ro"))
-        try:
-            bits, _ = container.get_archive(self._abs(path))
-            raw = b"".join(bits)
-            with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
-                member = tar.next()
-                if member is None:
-                    raise FileNotFoundError(path)
-                extracted = tar.extractfile(member)
-                return extracted.read() if extracted else b""
-        finally:
-            container.remove(force=True)
+        """Read a file from the mounted workspace volume inside a hardened container."""
+        target = self._abs(path)
+        res = self.run(
+            ["sh", "-c", 'if [ ! -f "$1" ]; then exit 44; fi; base64 "$1"', "_", target],
+            timeout=_FILE_IO_TIMEOUT,
+        )
+        if res.exit_code == 44:
+            raise FileNotFoundError(path)
+        if res.exit_code != 0:
+            raise OSError(f"Failed to read {path!r} from sandbox: {res.stderr or res.stdout}")
+        return base64.b64decode(res.stdout)
 
     def write_file(self, path: str, data: bytes) -> None:
-        """Write a file into the workspace via a short-lived helper container."""
-        container = self._create_container(**self._helper_create_kwargs("rw"))
-        try:
-            abs_path = PurePosixPath(self._abs(path))
-            archive = io.BytesIO()
-            with tarfile.open(fileobj=archive, mode="w") as tar:
-                info = tarfile.TarInfo(name=abs_path.name)
-                info.size = len(data)
-                uid, gid = self._parse_user_ids()
-                info.uid = uid
-                info.gid = gid
-                tar.addfile(info, io.BytesIO(data))
-            archive.seek(0)
-            container.put_archive(str(abs_path.parent), archive.read())
-        finally:
-            container.remove(force=True)
+        """Write a file into the mounted workspace volume inside a hardened container.
+
+        Running inside an ephemeral hardened container guarantees tmpfs-backed
+        Docker volumes are mounted, preserves executable bits when overwriting
+        existing files, creates parent directories, and writes as ``config.user``.
+        """
+        target = self._abs(path)
+        encoded = base64.b64encode(data).decode("ascii")
+        if not encoded:
+            res = self.run(
+                ["sh", "-c", 'mkdir -p "$(dirname "$1")" && : > "$1"', "_", target],
+                timeout=_FILE_IO_TIMEOUT,
+            )
+            if res.exit_code != 0:
+                raise OSError(f"Failed to write {path!r}: {res.stderr or res.stdout}")
+            return
+
+        # Write in bounded base64 chunks via environment variable (avoids ARG_MAX).
+        chunks = [
+            encoded[i : i + _B64_CHUNK_CHARS] for i in range(0, len(encoded), _B64_CHUNK_CHARS)
+        ]
+        for idx, chunk in enumerate(chunks):
+            redir = ">" if idx == 0 else ">>"
+            script = f'mkdir -p "$(dirname "$1")" && printf %s "$_SBX_B64" | base64 -d {redir} "$1"'
+            res = self.run(
+                ["sh", "-c", script, "_", target],
+                timeout=_FILE_IO_TIMEOUT,
+                extra_env={"_SBX_B64": chunk},
+            )
+            if res.exit_code != 0:
+                raise OSError(f"Failed to write {path!r}: {res.stderr or res.stdout}")
 
     def destroy(self) -> None:
-        """Remove the workspace volume. Containers are removed per-run already."""
-        try:
-            self._client.volumes.get(self._volume_name).remove(force=True)
-        except AttributeError:
-            # Fake/minimal clients may hand back the created volume directly.
-            for vol in getattr(self._client.volumes, "created", []):
-                if vol.name == self._volume_name:
-                    vol.remove(force=True)
+        """Clean up all files inside the sandbox workspace and remove the host directory."""
+        if self._host_dir is not None:
+            if self._host_dir.exists() and any(self._host_dir.iterdir()):
+                # Files created inside the container are owned by config.user (10001:10001),
+                # so clear contents as 10001:10001 before removing the host directory.
+                with contextlib.suppress(Exception):
+                    self.run(
+                        [
+                            "sh",
+                            "-c",
+                            'find "$1" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +',
+                            "_",
+                            self._config.workspace_dir,
+                        ],
+                        timeout=30,
+                    )
+            shutil.rmtree(self._host_dir, ignore_errors=True)
+            self._host_dir = None
         self._workspace = None
-
-    def _parse_user_ids(self) -> tuple[int, int]:
-        parts = self._config.user.split(":", 1)
-        try:
-            uid = int(parts[0])
-            gid = int(parts[1]) if len(parts) == 2 else uid
-            return uid, gid
-        except ValueError:
-            return 0, 0
 
     def _abs(self, path: str) -> str:
         p = PurePosixPath(path)

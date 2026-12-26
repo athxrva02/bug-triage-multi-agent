@@ -8,6 +8,7 @@ test; here we assert the backend *passes the hardening through* and cleans up.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -76,15 +77,27 @@ class FakeDockerClient:
         self.volumes = FakeVolumes()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_ws_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SANDBOX_WORKSPACE_ROOT", str(tmp_path))
+
+
 @pytest.fixture
 def client() -> FakeDockerClient:
     return FakeDockerClient(FakeContainer(exit_code=0, stdout=b"ok\n", stderr=b"warn\n"))
 
 
-def test_prepare_creates_a_workspace_volume(client: FakeDockerClient) -> None:
+def test_prepare_creates_writable_workspace_dir(
+    client: FakeDockerClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SANDBOX_WORKSPACE_ROOT", str(tmp_path))
     sbx = GvisorSandbox(SandboxConfig(), client)
-    sbx.prepare("octo/repo", "abc123")
-    assert len(client.volumes.created) == 1
+    ws = sbx.prepare("octo/repo", "abc123")
+    ws_path = Path(ws.volume)
+    assert ws_path.is_dir()
+    assert ws_path.parent == tmp_path
+    sbx.destroy()
+    assert not ws_path.exists()
 
 
 def test_run_launches_container_with_hardening(client: FakeDockerClient) -> None:
@@ -137,8 +150,37 @@ def test_timeout_marks_timed_out_and_stops_container() -> None:
     assert container.removed is True
 
 
-def test_destroy_removes_the_workspace_volume(client: FakeDockerClient) -> None:
+def test_destroy_removes_workspace_dir(
+    client: FakeDockerClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SANDBOX_WORKSPACE_ROOT", str(tmp_path))
+    sbx = GvisorSandbox(SandboxConfig(), client)
+    ws = sbx.prepare("octo/repo", "abc123")
+    ws_path = Path(ws.volume)
+    (ws_path / "dummy.txt").write_text("hi")
+    sbx.destroy()
+    assert not ws_path.exists()
+    # Cleanup container ran with full hardening before host rmtree.
+    assert client.containers.run_calls[-1]["runtime"] == "runsc"
+
+
+def test_read_file_and_write_file_execute_inside_hardened_container() -> None:
+    import base64
+
+    encoded = base64.b64encode(b"print(42)\n")
+    client = FakeDockerClient(FakeContainer(exit_code=0, stdout=encoded))
     sbx = GvisorSandbox(SandboxConfig(), client)
     sbx.prepare("octo/repo", "abc123")
-    sbx.destroy()
-    assert client.volumes.created[0].removed is True
+
+    assert sbx.read_file("src/mod.py") == b"print(42)\n"
+    sbx.write_file("src/mod.py", b"print(99)\n")
+    last = client.containers.run_calls[-1]
+    assert last["runtime"] == "runsc"
+    assert last["network_mode"] == "none"
+    assert last["environment"]["_SBX_B64"] == base64.b64encode(b"print(99)\n").decode("ascii")
+
+    missing_client = FakeDockerClient(FakeContainer(exit_code=44))
+    sbx_missing = GvisorSandbox(SandboxConfig(), missing_client)
+    sbx_missing.prepare("octo/repo", "abc123")
+    with pytest.raises(FileNotFoundError):
+        sbx_missing.read_file("missing.py")

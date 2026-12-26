@@ -286,7 +286,12 @@ class SwebenchImageSandbox:
         copy_cfg = self._config.model_copy(update={"workspace_dir": "/mnt/ws"})
         kwargs = build_run_kwargs(
             copy_cfg,
-            ["sh", "-c", "cp -a /testbed/. /mnt/ws/ && chmod -R u+w /mnt/ws"],
+            [
+                "sh",
+                "-c",
+                "cp -a /testbed/. /mnt/ws/ && "
+                "find /mnt/ws -mindepth 1 ! -type l -exec chmod u+w {} +",
+            ],
             workspace_volume=ws.volume,
             network=False,
         )
