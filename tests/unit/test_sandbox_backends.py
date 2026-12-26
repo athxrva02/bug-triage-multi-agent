@@ -134,7 +134,11 @@ def test_sandbox_factory_dispatches_all_three_backends(monkeypatch: pytest.Monke
     sbx_g = gvisor_factory()
     assert isinstance(sbx_g, GvisorSandbox)
 
-    # 2. docker_vm (explicit opt-in)
+    # 2. docker_vm (explicit opt-in on macOS/Windows desktop VM hosts)
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
     vm_factory = build_sandbox_factory(
         SandboxSettings(backend="docker_vm"), docker_client=DummyDocker()
     )
