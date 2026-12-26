@@ -1,0 +1,29 @@
+{
+  "source": "huggingface:princeton-nlp/SWE-bench_Verified",
+  "seed": 42,
+  "count": 10,
+  "instance_ids": [
+    "astropy__astropy-8872",
+    "django__django-11951",
+    "matplotlib__matplotlib-25332",
+    "mwaskom__seaborn-3187",
+    "pallets__flask-5014",
+    "psf__requests-1766",
+    "pydata__xarray-4629",
+    "pylint-dev__pylint-6528",
+    "pytest-dev__pytest-7490",
+    "scikit-learn__scikit-learn-14053"
+  ],
+  "repos": [
+    "astropy/astropy",
+    "django/django",
+    "matplotlib/matplotlib",
+    "mwaskom/seaborn",
+    "pallets/flask",
+    "psf/requests",
+    "pydata/xarray",
+    "pylint-dev/pylint",
+    "pytest-dev/pytest",
+    "scikit-learn/scikit-learn"
+  ]
+}

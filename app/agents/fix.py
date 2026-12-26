@@ -639,11 +639,16 @@ def _extract_context_symbols(*texts: str, limit: int = 12) -> list[str]:
 
 
 def _find_symbol_lines(path: str, text: str, symbols: list[str], *, limit: int = 4) -> list[int]:
-    """Locate AST def/class or mention line numbers for bug-report symbols in a large file."""
+    """Locate AST def/class or mention line numbers for bug-report symbols in a large file.
+
+    Scores candidate lines by exact/substring definition matches and distinct
+    symbol density so deep target methods (e.g. ``_batched_insert`` at line 1209)
+    rank ahead of incidental early mentions.
+    """
     if not symbols:
         return []
     sym_lower = [s.lower() for s in symbols]
-    hits: list[int] = []
+    scored: dict[int, int] = {}
 
     if path.endswith(".py"):
         try:
@@ -651,22 +656,35 @@ def _find_symbol_lines(path: str, text: str, symbols: list[str], *, limit: int =
             for node in ast.walk(tree):
                 if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
                     name_l = node.name.lower()
-                    if any(s == name_l or s in name_l for s in sym_lower):
-                        hits.append(node.lineno)
+                    score = 0
+                    for s in sym_lower:
+                        if s == name_l:
+                            score += 10
+                        elif s in name_l or (len(name_l) >= 5 and name_l in s):
+                            score += 5
+                    if score > 0:
+                        scored[node.lineno] = max(scored.get(node.lineno, 0), score)
         except SyntaxError:
             pass
 
-    if len(hits) < limit:
-        for idx, line in enumerate(text.splitlines(), start=1):
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            low = stripped.lower()
-            if any(s in low for s in sym_lower) and not any(abs(idx - prev) < 25 for prev in hits):
-                hits.append(idx)
-                if len(hits) >= limit:
-                    break
-    return sorted(set(hits))[:limit]
+    for idx, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        low = stripped.lower()
+        matches = sum(1 for s in sym_lower if s in low)
+        if matches > 0:
+            scored[idx] = max(scored.get(idx, 0), matches * 2)
+
+    ranked = sorted(scored.items(), key=lambda kv: (-kv[1], kv[0]))
+    selected: list[int] = []
+    for line_no, _ in ranked:
+        if any(abs(line_no - prev) < 25 for prev in selected):
+            continue
+        selected.append(line_no)
+        if len(selected) >= limit:
+            break
+    return sorted(selected)
 
 
 def _matching_lines(file_path: str, trace_lines: dict[str, list[int]]) -> list[int]:
