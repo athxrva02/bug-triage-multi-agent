@@ -92,7 +92,15 @@ class PgVectorDuplicateFinder:
             vectors = self._embedder.embed([text], model=self._model)
             if not vectors:
                 return []
-            matches = self._index.search_similar(report.repo, vectors[0], top_k=self._top_k)
+            try:
+                matches = self._index.search_similar(
+                    report.repo,
+                    vectors[0],
+                    top_k=self._top_k,
+                    exclude_issue_ref=report.source_ref,  # type: ignore[call-arg]
+                )
+            except TypeError:
+                matches = self._index.search_similar(report.repo, vectors[0], top_k=self._top_k)
         except Exception:
             logger.warning("pgvector duplicate lookup failed; falling back to empty matches")
             return []

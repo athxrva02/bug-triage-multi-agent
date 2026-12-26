@@ -11,6 +11,7 @@ import math
 import uuid
 
 from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.agents.types import BisectionOutcome, BugReport, Candidate, DuplicateMatch
@@ -172,15 +173,18 @@ class SqlStore:
     # -- pgvector issue similarity index (used by PgVectorDuplicateFinder) --
 
     def search_similar(
-        self, repo: str, embedding: list[float], *, top_k: int = 5
+        self,
+        repo: str,
+        embedding: list[float],
+        *,
+        top_k: int = 5,
+        exclude_issue_ref: str | None = None,
     ) -> list[DuplicateMatch]:
         distance_col = IssueEmbedding.embedding.cosine_distance(embedding).label("distance")
-        stmt = (
-            select(IssueEmbedding.issue_ref, distance_col)
-            .where(IssueEmbedding.repo == repo)
-            .order_by(distance_col.asc())
-            .limit(top_k)
-        )
+        stmt = select(IssueEmbedding.issue_ref, distance_col).where(IssueEmbedding.repo == repo)
+        if exclude_issue_ref is not None:
+            stmt = stmt.where(IssueEmbedding.issue_ref != exclude_issue_ref)
+        stmt = stmt.order_by(distance_col.asc()).limit(top_k)
         with self._session_factory() as session:
             rows = session.execute(stmt).all()
         matches: list[DuplicateMatch] = []
@@ -201,21 +205,19 @@ class SqlStore:
     def upsert_issue_embedding(
         self, repo: str, issue_ref: str, title: str, embedding: list[float]
     ) -> None:
-        with self._session_factory() as session, session.begin():
-            existing = (
-                session.query(IssueEmbedding)
-                .filter(IssueEmbedding.repo == repo, IssueEmbedding.issue_ref == issue_ref)
-                .first()
+        stmt = (
+            pg_insert(IssueEmbedding)
+            .values(
+                id=uuid.uuid4(),
+                repo=repo,
+                issue_ref=issue_ref,
+                title=title,
+                embedding=embedding,
             )
-            if existing is not None:
-                existing.title = title
-                existing.embedding = embedding
-            else:
-                session.add(
-                    IssueEmbedding(
-                        repo=repo,
-                        issue_ref=issue_ref,
-                        title=title,
-                        embedding=embedding,
-                    )
-                )
+            .on_conflict_do_update(
+                constraint="uq_issue_embeddings_repo_ref",
+                set_={"title": title, "embedding": embedding},
+            )
+        )
+        with self._session_factory() as session, session.begin():
+            session.execute(stmt)
