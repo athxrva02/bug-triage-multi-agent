@@ -142,3 +142,25 @@ def test_destroy_removes_the_workspace_volume(client: FakeDockerClient) -> None:
     sbx.prepare("octo/repo", "abc123")
     sbx.destroy()
     assert client.volumes.created[0].removed is True
+
+
+def test_read_file_and_write_file_execute_inside_hardened_container() -> None:
+    import base64
+
+    encoded = base64.b64encode(b"print(42)\n")
+    client = FakeDockerClient(FakeContainer(exit_code=0, stdout=encoded))
+    sbx = GvisorSandbox(SandboxConfig(), client)
+    sbx.prepare("octo/repo", "abc123")
+
+    assert sbx.read_file("src/mod.py") == b"print(42)\n"
+    sbx.write_file("src/mod.py", b"print(99)\n")
+    last = client.containers.run_calls[-1]
+    assert last["runtime"] == "runsc"
+    assert last["network_mode"] == "none"
+    assert last["environment"]["_SBX_B64"] == base64.b64encode(b"print(99)\n").decode("ascii")
+
+    missing_client = FakeDockerClient(FakeContainer(exit_code=44))
+    sbx_missing = GvisorSandbox(SandboxConfig(), missing_client)
+    sbx_missing.prepare("octo/repo", "abc123")
+    with pytest.raises(FileNotFoundError):
+        sbx_missing.read_file("missing.py")

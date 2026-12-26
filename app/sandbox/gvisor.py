@@ -12,8 +12,7 @@ mounts the Docker socket.
 
 from __future__ import annotations
 
-import io
-import tarfile
+import base64
 import time
 import uuid
 from pathlib import PurePosixPath
@@ -23,6 +22,9 @@ import requests
 
 from app.sandbox.config import SandboxConfig, build_run_kwargs
 from app.sandbox.interface import RunResult, Workspace
+
+_FILE_IO_TIMEOUT = 60
+_B64_CHUNK_CHARS = 48_000
 
 
 class GvisorSandbox:
@@ -50,7 +52,7 @@ class GvisorSandbox:
 
         Provisions a size-capped tmpfs-backed Docker volume owned by the
         unprivileged sandbox user (``config.user``, mode ``0755``) so non-root
-        gVisor containers can write strictly inside ``/workspace`` without
+        gVisor containers can write strictly inside the workspace without
         running any root init container or relaxing rootfs read-only isolation.
         """
         uid, gid = self._parse_user_ids()
@@ -69,20 +71,21 @@ class GvisorSandbox:
         self._workspace = Workspace(repo=repo, ref=ref, volume=self._volume_name)
         return self._workspace
 
-    def _create_container(self, **kwargs: Any) -> Any:
-        try:
-            return self._client.containers.create(self._config.image, **kwargs)
-        except Exception as exc:
-            if type(exc).__name__ == "ImageNotFound" and hasattr(self._client, "images"):
-                self._client.images.pull(self._config.image)
-                return self._client.containers.create(self._config.image, **kwargs)
-            raise
-
-    def run(self, cmd: list[str], timeout: int, *, network: bool = False) -> RunResult:
+    def run(
+        self,
+        cmd: list[str],
+        timeout: int,
+        *,
+        network: bool = False,
+        extra_env: dict[str, str] | None = None,
+    ) -> RunResult:
         """Execute ``cmd`` in a fresh hardened container; destroy it afterwards."""
-        kwargs = build_run_kwargs(
-            self._config, cmd, workspace_volume=self._volume_name, network=network
+        cfg = (
+            self._config.model_copy(update={"env": {**self._config.env, **extra_env}})
+            if extra_env
+            else self._config
         )
+        kwargs = build_run_kwargs(cfg, cmd, workspace_volume=self._volume_name, network=network)
         started = time.monotonic()
         container = self._client.containers.run(self._config.image, **kwargs)
         timed_out = False
@@ -106,48 +109,51 @@ class GvisorSandbox:
             timed_out=timed_out,
         )
 
-    def _helper_create_kwargs(self, mode: str) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {
-            "command": ["true"],
-            "network_mode": "none",
-            "volumes": {self._volume_name: {"bind": self._config.workspace_dir, "mode": mode}},
-        }
-        if self._config.runtime is not None:
-            kwargs["runtime"] = self._config.runtime
-        return kwargs
-
     def read_file(self, path: str) -> bytes:
-        """Read a file from the workspace via a short-lived helper container."""
-        container = self._create_container(**self._helper_create_kwargs("ro"))
-        try:
-            bits, _ = container.get_archive(self._abs(path))
-            raw = b"".join(bits)
-            with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
-                member = tar.next()
-                if member is None:
-                    raise FileNotFoundError(path)
-                extracted = tar.extractfile(member)
-                return extracted.read() if extracted else b""
-        finally:
-            container.remove(force=True)
+        """Read a file from the mounted workspace volume inside a hardened container."""
+        target = self._abs(path)
+        res = self.run(
+            ["sh", "-c", 'if [ ! -f "$1" ]; then exit 44; fi; base64 "$1"', "_", target],
+            timeout=_FILE_IO_TIMEOUT,
+        )
+        if res.exit_code == 44:
+            raise FileNotFoundError(path)
+        if res.exit_code != 0:
+            raise OSError(f"Failed to read {path!r} from sandbox: {res.stderr or res.stdout}")
+        return base64.b64decode(res.stdout)
 
     def write_file(self, path: str, data: bytes) -> None:
-        """Write a file into the workspace via a short-lived helper container."""
-        container = self._create_container(**self._helper_create_kwargs("rw"))
-        try:
-            abs_path = PurePosixPath(self._abs(path))
-            archive = io.BytesIO()
-            with tarfile.open(fileobj=archive, mode="w") as tar:
-                info = tarfile.TarInfo(name=abs_path.name)
-                info.size = len(data)
-                uid, gid = self._parse_user_ids()
-                info.uid = uid
-                info.gid = gid
-                tar.addfile(info, io.BytesIO(data))
-            archive.seek(0)
-            container.put_archive(str(abs_path.parent), archive.read())
-        finally:
-            container.remove(force=True)
+        """Write a file into the mounted workspace volume inside a hardened container.
+
+        Running inside an ephemeral hardened container guarantees tmpfs-backed
+        Docker volumes are mounted, preserves executable bits when overwriting
+        existing files, creates parent directories, and writes as ``config.user``.
+        """
+        target = self._abs(path)
+        encoded = base64.b64encode(data).decode("ascii")
+        if not encoded:
+            res = self.run(
+                ["sh", "-c", 'mkdir -p "$(dirname "$1")" && : > "$1"', "_", target],
+                timeout=_FILE_IO_TIMEOUT,
+            )
+            if res.exit_code != 0:
+                raise OSError(f"Failed to write {path!r}: {res.stderr or res.stdout}")
+            return
+
+        # Write in bounded base64 chunks via environment variable (avoids ARG_MAX).
+        chunks = [
+            encoded[i : i + _B64_CHUNK_CHARS] for i in range(0, len(encoded), _B64_CHUNK_CHARS)
+        ]
+        for idx, chunk in enumerate(chunks):
+            redir = ">" if idx == 0 else ">>"
+            script = f'mkdir -p "$(dirname "$1")" && printf %s "$_SBX_B64" | base64 -d {redir} "$1"'
+            res = self.run(
+                ["sh", "-c", script, "_", target],
+                timeout=_FILE_IO_TIMEOUT,
+                extra_env={"_SBX_B64": chunk},
+            )
+            if res.exit_code != 0:
+                raise OSError(f"Failed to write {path!r}: {res.stderr or res.stdout}")
 
     def destroy(self) -> None:
         """Remove the workspace volume. Containers are removed per-run already."""

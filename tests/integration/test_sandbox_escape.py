@@ -107,3 +107,20 @@ def test_write_inside_workspace_allowed(sandbox: GvisorSandbox) -> None:
         diag = _sh(sandbox, "id; ls -ld /workspace; mount | grep workspace || true")
         raise AssertionError(f"write failed: {result!r}\ndiag:\n{diag.stdout}\n{diag.stderr}")
     assert "ok" in result.stdout
+
+
+def test_write_file_and_read_file_persist_on_tmpfs_volume(sandbox: GvisorSandbox) -> None:
+    # Verifies write_file() actually lands on the mounted tmpfs workspace volume
+    # so subsequent run() and read_file() containers observe the written bytes.
+    payload = b"def hello():\n    return 'world'\n"
+    sandbox.write_file("nested/sub/mod.py", payload)
+    assert sandbox.read_file("nested/sub/mod.py") == payload
+    ran = _sh(
+        sandbox,
+        "python3 -c \"import sys; sys.path.insert(0, '/workspace/nested/sub'); "
+        'import mod; print(mod.hello())"',
+    )
+    assert ran.exit_code == 0
+    assert ran.stdout.strip() == "world"
+    with pytest.raises(FileNotFoundError):
+        sandbox.read_file("does/not/exist.py")
