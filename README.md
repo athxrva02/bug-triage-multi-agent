@@ -1,8 +1,10 @@
-# Automated Bug Triage & Reproduction Agent
+# Vivarium
 
-[![CI](https://github.com/athxrva02/bug-triage-multi-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/athxrva02/bug-triage-multi-agent/actions/workflows/ci.yml)
+[![CI](https://github.com/athxrva02/vivarium/actions/workflows/ci.yml/badge.svg)](https://github.com/athxrva02/vivarium/actions/workflows/ci.yml)
 
-A safe, audited multi-agent system that ingests a bug report (HTTP API or GitHub issue webhook), triages and deduplicates it via Postgres `pgvector`, reproduces it deterministically inside a **gVisor (`runsc`) sandbox**, optionally bisects to the introducing commit, localizes the fault with **Ochiai SBFL + bounded `git grep`**, drafts iterative `SEARCH`/`REPLACE` patches with fail-fast repro feedback, validates the patch, and either opens a **human-gated Draft PR** or **escalates** with a calibrated, self-contained report. Targets arbitrary **Python** and **Java** (Maven / Gradle) GitHub repositories.
+> *A sealed enclosure where bugs are safely reproduced, bisected, localized, and repaired.*
+
+**Vivarium** is a safe, audited multi-agent bug-repair system that ingests a bug report (HTTP API or GitHub issue webhook), triages and deduplicates it via Postgres `pgvector`, reproduces it deterministically inside a **gVisor (`runsc`) sandbox**, optionally bisects to the introducing commit, localizes the fault with **Ochiai SBFL + bounded `git grep`**, drafts iterative `SEARCH`/`REPLACE` patches with fail-fast repro feedback, validates the patch, and either opens a **human-gated Draft PR** or **escalates** with a calibrated, self-contained report. Targets arbitrary **Python** and **Java** (Maven / Gradle) GitHub repositories.
 
 > Design spec: [`docs/spec.md`](docs/spec.md). Contributor & TDD conventions: [`CLAUDE.md`](CLAUDE.md).
 
