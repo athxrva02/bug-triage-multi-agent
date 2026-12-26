@@ -200,3 +200,59 @@ def test_cloning_sandbox_enables_network_only_for_fetch_and_validates_repo() -> 
 
     with pytest.raises(ValueError, match="Invalid GitHub repo"):
         sbx.prepare("../bad/repo", "deadbeef")
+
+
+def test_fetch_hf_swebench_instances_paginates_and_maps_rows() -> None:
+    import httpx
+    from app.eval.swebench import fetch_hf_swebench_instances
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params.get("offset", "0"))
+        if offset == 0:
+            return httpx.Response(
+                200,
+                json={
+                    "num_rows_total": 2,
+                    "rows": [
+                        {
+                            "row": {
+                                "instance_id": "django__django-100",
+                                "repo": "django/django",
+                                "base_commit": "abc1234",
+                                "problem_statement": "QuerySet bug\nDetails",
+                                "FAIL_TO_PASS": '["tests/test_q.py::test_one"]',
+                                "test_patch": "diff --git a/t.py b/t.py\n",
+                                "patch": "diff --git a/s.py b/s.py\n",
+                            }
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "num_rows_total": 2,
+                "rows": [
+                    {
+                        "row": {
+                            "instance_id": "sympy__sympy-200",
+                            "repo": "sympy/sympy",
+                            "base_commit": "def5678",
+                            "problem_statement": "Simplify bug",
+                            "FAIL_TO_PASS": ["sympy/tests/test_s.py::test_two"],
+                            "test_patch": "",
+                            "patch": "",
+                        }
+                    }
+                ],
+            },
+        )
+
+    instances = fetch_hf_swebench_instances(
+        page_size=1,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert [i.instance_id for i in instances] == ["django__django-100", "sympy__sympy-200"]
+    assert instances[0].fail_to_pass == ["tests/test_q.py::test_one"]
+    assert instances[0].reference_patch == "diff --git a/s.py b/s.py\n"
+    assert instances[1].fail_to_pass == ["sympy/tests/test_s.py::test_two"]

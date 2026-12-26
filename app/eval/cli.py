@@ -43,6 +43,7 @@ from app.eval.runner import (
 from app.eval.swebench import (
     Instance,
     InstanceReproSynthesizer,
+    fetch_hf_swebench_instances,
     load_instances,
     to_bug_report,
 )
@@ -99,10 +100,18 @@ def _assert_gvisor_available(docker_client: Any) -> None:
 
 
 def _cmd_slice(args: argparse.Namespace) -> int:
-    instances = load_instances(args.input)
+    if args.input:
+        instances = load_instances(args.input)
+        source_label = str(args.input)
+    elif args.hf_dataset:
+        instances = fetch_hf_swebench_instances(dataset=args.hf_dataset)
+        source_label = f"huggingface:{args.hf_dataset}"
+    else:
+        raise ValueError("Provide either --input <jsonl> or --hf-dataset <dataset>")
+
     chosen = stratified_sample(instances, n=args.n, seed=args.seed)
     manifest = {
-        "source": str(args.input),
+        "source": source_label,
         "seed": args.seed,
         "count": len(chosen),
         "instance_ids": [inst.instance_id for inst in chosen],
@@ -266,7 +275,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_slice = sub.add_parser("slice", help="Create a deterministic repo-stratified slice.")
-    p_slice.add_argument("--input", required=True, help="Full SWE-bench JSONL input path.")
+    p_slice.add_argument("--input", default="", help="Local SWE-bench JSONL input path.")
+    p_slice.add_argument(
+        "--hf-dataset",
+        default="",
+        help="Public HuggingFace dataset id (e.g. princeton-nlp/SWE-bench_Verified).",
+    )
     p_slice.add_argument("--n", type=int, default=40, help="Number of instances to sample.")
     p_slice.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
     p_slice.add_argument(
