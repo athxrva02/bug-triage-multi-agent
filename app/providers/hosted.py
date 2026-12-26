@@ -8,6 +8,7 @@ and are sent in request headers (never URL query strings).
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from typing import Any
@@ -18,6 +19,7 @@ from app.providers.base import Completion, Message
 
 _DEFAULT_TIMEOUT = 180.0
 _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m)")
 
 
 def _post_with_retry(
@@ -56,14 +58,36 @@ def _post_with_retry(
     raise last_exc
 
 
+def _parse_duration_seconds(raw: str) -> float | None:
+    """Parse numeric seconds or Go-style durations (e.g. '4.2s', '1m5s', '500ms')."""
+    text = raw.strip()
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    matches = _DURATION_TOKEN_RE.findall(text)
+    if not matches:
+        return None
+    total = 0.0
+    for val_s, unit in matches:
+        val = float(val_s)
+        if unit == "ms":
+            total += val / 1000.0
+        elif unit == "s":
+            total += val
+        elif unit == "m":
+            total += val * 60.0
+    return total
+
+
 def _retry_delay(response: httpx.Response, default: float) -> float:
-    retry_after = response.headers.get("Retry-After")
-    if retry_after is not None:
-        try:
-            return max(0.0, float(retry_after))
-        except ValueError:
-            pass
-    return default
+    for header in ("Retry-After", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests"):
+        val = response.headers.get(header)
+        if val is not None:
+            parsed = _parse_duration_seconds(val)
+            if parsed is not None:
+                return min(65.0, max(0.5, parsed))
+    return min(65.0, default)
 
 
 class OpenAICompatibleProvider:
@@ -76,8 +100,8 @@ class OpenAICompatibleProvider:
         api_key: str | None = None,
         client: httpx.Client | None = None,
         timeout: float = _DEFAULT_TIMEOUT,
-        max_retries: int = 3,
-        base_backoff: float = 1.0,
+        max_retries: int = 5,
+        base_backoff: float = 2.0,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._endpoint = endpoint.rstrip("/")
@@ -155,8 +179,8 @@ class GeminiProvider:
         api_key: str,
         client: httpx.Client | None = None,
         timeout: float = _DEFAULT_TIMEOUT,
-        max_retries: int = 3,
-        base_backoff: float = 1.0,
+        max_retries: int = 5,
+        base_backoff: float = 2.0,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._endpoint = endpoint.rstrip("/")
@@ -250,8 +274,8 @@ class AnthropicProvider:
         api_key: str,
         client: httpx.Client | None = None,
         timeout: float = _DEFAULT_TIMEOUT,
-        max_retries: int = 3,
-        base_backoff: float = 1.0,
+        max_retries: int = 5,
+        base_backoff: float = 2.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         anthropic_version: str = "2023-06-01",
     ) -> None:

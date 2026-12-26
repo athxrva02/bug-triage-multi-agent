@@ -64,6 +64,7 @@ from app.orchestrator.composition import _DEFAULT_TAXONOMY
 from app.orchestrator.confidence import GateConfig
 from app.orchestrator.dag import Agents, Orchestrator, RunOutcome
 from app.orchestrator.store import InMemoryStore
+from app.providers.base import Message
 from app.providers.factory import build_llm_client
 from app.sandbox.factory import build_sandbox_factory
 from app.sandbox.interface import RunResult, Sandbox, Workspace
@@ -148,6 +149,30 @@ def _cmd_slice(args: argparse.Namespace) -> int:
         jsonl_path.write_text(
             "\n".join(inst.model_dump_json() for inst in chosen) + "\n",
             encoding="utf-8",
+        )
+    return 0
+
+
+def _cmd_preflight(args: argparse.Namespace) -> int:
+    """Verify configured LLM credentials and model endpoints before pulling containers."""
+    settings = load_settings(args.config)
+    checked: set[tuple[str, str, str]] = set()
+    for role, cfg in (
+        ("reproduction/localize", settings.agents.reproduction),
+        ("fix", settings.agents.fix),
+        ("reviewer", settings.agents.reviewer),
+    ):
+        key = (cfg.provider, cfg.endpoint, cfg.model)
+        if key in checked:
+            continue
+        checked.add(key)
+        client = build_llm_client(cfg.model_copy(update={"max_tokens": 16, "temperature": 0.0}))
+        comp = client.complete([Message(role="user", content="Reply with OK.")])
+        print(
+            f"[preflight OK] {role}: provider={cfg.provider} model={comp.model} "
+            f"latency={comp.latency_ms}ms",
+            file=sys.stderr,
+            flush=True,
         )
     return 0
 
@@ -430,6 +455,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--limit", type=int, default=0, help="Optional cap on instances to run.")
     p_run.set_defaults(func=_cmd_run)
+
+    p_pre = sub.add_parser("preflight", help="Verify LLM API key and model access in <5s.")
+    p_pre.add_argument("--config", default="app/config/eval_groq.yaml", help="Settings YAML path.")
+    p_pre.set_defaults(func=_cmd_preflight)
 
     p_sum = sub.add_parser("summarize", help="Generate SUMMARY.md and calibration.svg from JSONL.")
     p_sum.add_argument("--results", required=True, help="Logged results JSONL path.")

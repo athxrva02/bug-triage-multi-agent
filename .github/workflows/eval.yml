@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       n_instances:
-        description: "Number of stratified SWE-bench Verified instances to evaluate (start with 10-20, up to 40)"
+        description: "Number of stratified SWE-bench Verified instances to evaluate (start with 10, up to 40)"
         required: true
-        default: "20"
+        default: "10"
         type: string
       seed:
         description: "Deterministic stratification seed"
@@ -16,29 +16,36 @@ on:
       config:
         description: "Evaluation config YAML"
         required: true
-        default: "app/config/eval_gemini.yaml"
-        type: string
+        default: "app/config/eval_groq.yaml"
+        type: choice
+        options:
+          - app/config/eval_groq.yaml
+          - app/config/eval_gemini.yaml
 
 permissions:
   contents: read
 
 jobs:
   swebench-eval:
-    name: SWE-bench Verified (gVisor + Gemini)
+    name: SWE-bench Verified (gVisor)
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify GEMINI_API_KEY secret is configured
-        run: |
-          if [[ -z "${GEMINI_API_KEY:-}" ]]; then
-            echo "ERROR: GEMINI_API_KEY repository secret is not set." >&2
-            echo "Add it in GitHub -> Settings -> Secrets and variables -> Actions -> New repository secret (name: GEMINI_API_KEY)." >&2
-            exit 1
-          fi
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - run: uv sync --locked --extra dev
+
+      - name: Preflight LLM API key and models (fails fast in <5s)
+        run: uv run python -m app.eval.cli preflight --config "${{ inputs.config }}"
 
       - name: Free disk space on runner for SWE-bench images
         run: |
@@ -57,12 +64,6 @@ jobs:
           sudo runsc install
           sudo systemctl restart docker
           docker run --rm --runtime=runsc alpine cat /proc/version
-
-      - uses: astral-sh/setup-uv@v6
-        with:
-          python-version: "3.12"
-
-      - run: uv sync --locked --extra dev
 
       - name: Fetch deterministic stratified SWE-bench Verified slice
         run: |
