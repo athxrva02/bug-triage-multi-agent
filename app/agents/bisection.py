@@ -24,7 +24,7 @@ _BISECT_TIMEOUT = 3600
 _MAX_BISECTION_DIFF_CHARS = 12_000
 _SCRIPT_PATH = "/workspace/bisect.sh"
 _LOG_PATH = "/workspace/bisect_log.txt"
-_FIRST_BAD_RE = re.compile(r"([0-9a-f]{7,40}) is the first bad commit")
+_FIRST_BAD_RE = re.compile(r"([0-9a-f]{7,40}) is the first '?bad'? commit")
 
 
 class StubBisectionAgent:

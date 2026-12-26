@@ -57,6 +57,15 @@ class GvisorSandbox:
         self._workspace = Workspace(repo=repo, ref=ref, volume=self._volume_name)
         return self._workspace
 
+    def _create_container(self, **kwargs: Any) -> Any:
+        try:
+            return self._client.containers.create(self._config.image, **kwargs)
+        except Exception as exc:
+            if type(exc).__name__ == "ImageNotFound" and hasattr(self._client, "images"):
+                self._client.images.pull(self._config.image)
+                return self._client.containers.create(self._config.image, **kwargs)
+            raise
+
     def _init_workspace_permissions(self) -> None:
         if not hasattr(self._client.containers, "create"):
             return
@@ -68,7 +77,7 @@ class GvisorSandbox:
         }
         if self._config.runtime is not None:
             kwargs["runtime"] = self._config.runtime
-        container = self._client.containers.create(self._config.image, **kwargs)
+        container = self._create_container(**kwargs)
         try:
             container.start()
             container.wait(timeout=30)
@@ -115,10 +124,7 @@ class GvisorSandbox:
 
     def read_file(self, path: str) -> bytes:
         """Read a file from the workspace via a short-lived helper container."""
-        container = self._client.containers.create(
-            self._config.image,
-            **self._helper_create_kwargs("ro"),
-        )
+        container = self._create_container(**self._helper_create_kwargs("ro"))
         try:
             bits, _ = container.get_archive(self._abs(path))
             raw = b"".join(bits)
@@ -133,10 +139,7 @@ class GvisorSandbox:
 
     def write_file(self, path: str, data: bytes) -> None:
         """Write a file into the workspace via a short-lived helper container."""
-        container = self._client.containers.create(
-            self._config.image,
-            **self._helper_create_kwargs("rw"),
-        )
+        container = self._create_container(**self._helper_create_kwargs("rw"))
         try:
             abs_path = PurePosixPath(self._abs(path))
             archive = io.BytesIO()
