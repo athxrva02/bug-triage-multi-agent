@@ -42,6 +42,8 @@ class SandboxConfig(BaseModel):
     timeout_seconds: int = Field(default=300, gt=0)
     # Size of the writable tmpfs mounted at /tmp inside the otherwise ro rootfs.
     tmp_size: str = "256m"
+    # Optional container environment variables (e.g. conda PATH / HOME=/tmp).
+    env: dict[str, str] = Field(default_factory=dict)
 
 
 def build_run_kwargs(
@@ -75,4 +77,6 @@ def build_run_kwargs(
     }
     if cfg.runtime is not None:
         kwargs["runtime"] = cfg.runtime
+    if cfg.env:
+        kwargs["environment"] = dict(cfg.env)
     return kwargs
