@@ -48,13 +48,32 @@ class GvisorSandbox:
     def prepare(self, repo: str, ref: str) -> Workspace:
         """Create the isolated workspace volume for ``repo`` at ``ref``.
 
-        Cloning the repo into the volume (which needs the restricted fetch
-        network) is layered on top by the reproduction pipeline; this method
-        establishes the writable surface and records the workspace handle.
+        Initializes workspace directory ownership to ``config.user`` so the
+        non-root sandbox user can write to ``/workspace`` inside read-only-root
+        containers.
         """
         self._client.volumes.create(name=self._volume_name)
+        self._init_workspace_permissions()
         self._workspace = Workspace(repo=repo, ref=ref, volume=self._volume_name)
         return self._workspace
+
+    def _init_workspace_permissions(self) -> None:
+        if not hasattr(self._client.containers, "create"):
+            return
+        kwargs: dict[str, Any] = {
+            "command": ["chown", self._config.user, self._config.workspace_dir],
+            "network_mode": "none",
+            "read_only": True,
+            "volumes": {self._volume_name: {"bind": self._config.workspace_dir, "mode": "rw"}},
+        }
+        if self._config.runtime is not None:
+            kwargs["runtime"] = self._config.runtime
+        container = self._client.containers.create(self._config.image, **kwargs)
+        try:
+            container.start()
+            container.wait(timeout=30)
+        finally:
+            container.remove(force=True)
 
     def run(self, cmd: list[str], timeout: int, *, network: bool = False) -> RunResult:
         """Execute ``cmd`` in a fresh hardened container; destroy it afterwards."""
@@ -124,6 +143,9 @@ class GvisorSandbox:
             with tarfile.open(fileobj=archive, mode="w") as tar:
                 info = tarfile.TarInfo(name=abs_path.name)
                 info.size = len(data)
+                uid, gid = self._parse_user_ids()
+                info.uid = uid
+                info.gid = gid
                 tar.addfile(info, io.BytesIO(data))
             archive.seek(0)
             container.put_archive(str(abs_path.parent), archive.read())
@@ -140,6 +162,15 @@ class GvisorSandbox:
                 if vol.name == self._volume_name:
                     vol.remove(force=True)
         self._workspace = None
+
+    def _parse_user_ids(self) -> tuple[int, int]:
+        parts = self._config.user.split(":", 1)
+        try:
+            uid = int(parts[0])
+            gid = int(parts[1]) if len(parts) == 2 else uid
+            return uid, gid
+        except ValueError:
+            return 0, 0
 
     def _abs(self, path: str) -> str:
         p = PurePosixPath(path)

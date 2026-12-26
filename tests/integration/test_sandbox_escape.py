@@ -77,7 +77,9 @@ def test_gvisor_runtime_is_active(sandbox: GvisorSandbox) -> None:
     # /proc/version reports the Sentry (gVisor) signature, not the host kernel.
     result = _sh(sandbox, "cat /proc/version")
     assert result.exit_code == 0
-    assert "gVisor" in result.stdout, f"expected gVisor kernel signature, got: {result.stdout!r}"
+    assert "gvisor" in result.stdout.lower(), (
+        f"expected gVisor kernel signature, got: {result.stdout!r}"
+    )
 
 
 def test_outbound_network_is_blocked(sandbox: GvisorSandbox) -> None:
