@@ -161,3 +161,20 @@ def test_groq_duration_rate_limit_header_parsing() -> None:
     assert _parse_duration_seconds("500ms") == 0.5
     resp = httpx.Response(429, headers={"x-ratelimit-reset-tokens": "3.5s"})
     assert _retry_delay(resp, default=1.0) == 3.5
+
+
+def test_repro_synthesizer_is_python36_compatible() -> None:
+    from app.eval.swebench import to_bug_report
+
+    inst = Instance(
+        instance_id="django__django-11951",
+        repo="django/django",
+        base_commit="abc",
+        problem_statement="bulk_create",
+        fail_to_pass=["test_x (bulk_create.tests.BulkCreateTests)"],
+        test_patch="diff --git a/tests/a.py b/tests/a.py\n--- a/tests/a.py\n+++ b/tests/a.py\n",
+    )
+    script = SwebenchReproSynthesizer(inst).synthesize(to_bug_report(inst), 0)
+    assert script is not None
+    assert "capture_output=" not in script
+    assert "stdout=subprocess.PIPE" in script

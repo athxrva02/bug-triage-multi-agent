@@ -304,6 +304,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
         try:
             agents_cfg = settings.agents
+            fix_agent = LLMFixAgent(
+                build_llm_client(agents_cfg.fix),
+                build_llm_client(agents_cfg.selection),
+                k=settings.fix.k,
+                max_repair_turns=settings.fix.max_repair_turns,
+                max_context_chars=settings.fix.max_context_chars,
+                test_cmd=reg_cmd,
+            )
             agents = Agents(
                 triage=RuleBasedTriageAgent(_DEFAULT_TAXONOMY),
                 reproduction=ReproductionAgent(
@@ -319,14 +327,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     build_llm_client(agents_cfg.reproduction),
                     ProfileCoverageCollector(),
                 ),
-                fix=LLMFixAgent(
-                    build_llm_client(agents_cfg.fix),
-                    build_llm_client(agents_cfg.selection),
-                    k=settings.fix.k,
-                    max_repair_turns=settings.fix.max_repair_turns,
-                    max_context_chars=settings.fix.max_context_chars,
-                    test_cmd=reg_cmd,
-                ),
+                fix=fix_agent,
                 validation=ValidationAgent(
                     LLMReviewer(build_llm_client(agents_cfg.reviewer)),
                     test_cmd=reg_cmd,
@@ -377,22 +378,28 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 "candidate_diff": (
                     outcome.selected_patch.diff[:4000] if outcome.selected_patch else ""
                 ),
+                "last_fix_feedback": fix_agent.last_feedback[-1200:],
                 "localized_files": [],
                 "repro_trace_tail": "",
                 "validation": None,
             }
-            if outcome.report:
-                loc = outcome.report.get("localization")
-                if isinstance(loc, dict):
-                    diag_entry["localized_files"] = [
-                        item.get("file")
-                        for item in (loc.get("locations") or [])
-                        if isinstance(item, dict)
-                    ][:5]
-                rep = outcome.report.get("repro")
-                if isinstance(rep, dict):
-                    diag_entry["repro_trace_tail"] = str(rep.get("stack_trace") or "")[-1200:]
-                diag_entry["validation"] = outcome.report.get("validation")
+            for ev_row in store.events:
+                if ev_row.run_id != outcome.run_id or ev_row.phase != "exit":
+                    continue
+                if ev_row.agent == "localize":
+                    locs = ev_row.outputs.get("locations")
+                    if isinstance(locs, list):
+                        diag_entry["localized_files"] = [
+                            item.get("file")
+                            for item in locs
+                            if isinstance(item, dict) and item.get("file")
+                        ][:5]
+                elif ev_row.agent == "reproduction":
+                    diag_entry["repro_trace_tail"] = str(ev_row.outputs.get("stack_trace") or "")[
+                        -1200:
+                    ]
+                elif ev_row.agent == "validation":
+                    diag_entry["validation"] = dict(ev_row.outputs)
             diagnostics.append(diag_entry)
         except Exception as exc:
             ev = EvalResult(

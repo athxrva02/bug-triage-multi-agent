@@ -57,7 +57,7 @@ sandbox:
 
 fix:
   k: 1
-  max_repair_turns: 2
+  max_repair_turns: 1
   max_context_chars: 16000
 reproduction:
   n_runs: 2

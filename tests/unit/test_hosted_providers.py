@@ -202,6 +202,33 @@ def test_retries_on_429_and_503_with_backoff_and_fails_fast_on_400() -> None:
         )
     assert bad_calls == 1
 
+    # Daily TPD quota exhaustion must fail fast rather than sleeping through retries.
+    tpd_calls = 0
+    tpd_sleeps: list[float] = []
+
+    def tpd_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal tpd_calls
+        tpd_calls += 1
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "3600"},
+            json={"error": {"message": "Rate limit reached: tokens per day (TPD)"}},
+        )
+
+    tpd_provider = OpenAICompatibleProvider(
+        endpoint="https://api.groq.test/openai/v1",
+        api_key="sk",
+        client=httpx.Client(transport=httpx.MockTransport(tpd_handler)),
+        sleep_fn=tpd_sleeps.append,
+        max_retries=5,
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        tpd_provider.complete(
+            [Message(role="user", content="x")], model="m", temperature=0.0, max_tokens=8
+        )
+    assert tpd_calls == 1
+    assert tpd_sleeps == []
+
 
 def test_factory_builds_hosted_providers_and_enforces_api_key(
     monkeypatch: pytest.MonkeyPatch,
