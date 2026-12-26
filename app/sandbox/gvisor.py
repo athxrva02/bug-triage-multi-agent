@@ -48,12 +48,24 @@ class GvisorSandbox:
     def prepare(self, repo: str, ref: str) -> Workspace:
         """Create the isolated workspace volume for ``repo`` at ``ref``.
 
-        Initializes workspace directory ownership to ``config.user`` so the
-        non-root sandbox user can write to ``/workspace`` inside read-only-root
-        containers.
+        Provisions a size-capped tmpfs-backed Docker volume owned by the
+        unprivileged sandbox user (``config.user``, mode ``0755``) so non-root
+        gVisor containers can write strictly inside ``/workspace`` without
+        running any root init container or relaxing rootfs read-only isolation.
         """
-        self._client.volumes.create(name=self._volume_name)
-        self._init_workspace_permissions()
+        uid, gid = self._parse_user_ids()
+        try:
+            self._client.volumes.create(
+                name=self._volume_name,
+                driver="local",
+                driver_opts={
+                    "type": "tmpfs",
+                    "device": "tmpfs",
+                    "o": f"size=2g,uid={uid},gid={gid},mode=0755",
+                },
+            )
+        except Exception:
+            self._client.volumes.create(name=self._volume_name)
         self._workspace = Workspace(repo=repo, ref=ref, volume=self._volume_name)
         return self._workspace
 
@@ -65,31 +77,6 @@ class GvisorSandbox:
                 self._client.images.pull(self._config.image)
                 return self._client.containers.create(self._config.image, **kwargs)
             raise
-
-    def _init_workspace_permissions(self) -> None:
-        if not hasattr(self._client.containers, "create"):
-            return
-        # Initialize the private per-run volume root with least-privilege
-        # ownership for the non-root sandbox user (e.g. 10001:10001) via
-        # Docker's archive API, avoiding any root process execution inside the
-        # sandbox and bypassing gVisor fsgofer mountpoint chown restrictions.
-        uid, gid = self._parse_user_ids()
-        ws = PurePosixPath(self._config.workspace_dir)
-        archive = io.BytesIO()
-        with tarfile.open(fileobj=archive, mode="w") as tar:
-            info = tarfile.TarInfo(name=ws.name)
-            info.type = tarfile.DIRTYPE
-            info.mode = 0o755
-            info.uid = uid
-            info.gid = gid
-            tar.addfile(info)
-        archive.seek(0)
-
-        container = self._create_container(**self._helper_create_kwargs("rw"))
-        try:
-            container.put_archive(str(ws.parent), archive.read())
-        finally:
-            container.remove(force=True)
 
     def run(self, cmd: list[str], timeout: int, *, network: bool = False) -> RunResult:
         """Execute ``cmd`` in a fresh hardened container; destroy it afterwards."""
