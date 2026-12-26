@@ -69,24 +69,24 @@ class GvisorSandbox:
     def _init_workspace_permissions(self) -> None:
         if not hasattr(self._client.containers, "create"):
             return
-        # gVisor's fsgofer drops CAP_CHOWN on mounted volume roots, so use chmod
-        # on the private per-run volume to make /workspace writable by the
-        # unprivileged non-root sandbox user (10001:10001).
-        kwargs: dict[str, Any] = {
-            "command": ["chmod", "0777", self._config.workspace_dir],
-            "network_mode": "none",
-            "read_only": True,
-            "volumes": {self._volume_name: {"bind": self._config.workspace_dir, "mode": "rw"}},
-        }
-        if self._config.runtime is not None:
-            kwargs["runtime"] = self._config.runtime
-        container = self._create_container(**kwargs)
+        # Initialize the private per-run volume root with least-privilege
+        # ownership for the non-root sandbox user (e.g. 10001:10001) via
+        # Docker's archive API, avoiding any root process execution inside the
+        # sandbox and bypassing gVisor fsgofer mountpoint chown restrictions.
+        uid, gid = self._parse_user_ids()
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            info = tarfile.TarInfo(name=".")
+            info.type = tarfile.DIRTYPE
+            info.mode = 0o755
+            info.uid = uid
+            info.gid = gid
+            tar.addfile(info)
+        archive.seek(0)
+
+        container = self._create_container(**self._helper_create_kwargs("rw"))
         try:
-            container.start()
-            result = container.wait(timeout=30)
-            if int(result.get("StatusCode", 0)) != 0:
-                err = container.logs(stdout=True, stderr=True).decode("utf-8", "replace")
-                raise RuntimeError(f"Failed to initialize sandbox workspace permissions: {err}")
+            container.put_archive(self._config.workspace_dir, archive.read())
         finally:
             container.remove(force=True)
 
