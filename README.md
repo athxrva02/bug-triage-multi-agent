@@ -73,7 +73,7 @@ flowchart LR
 
 ```bash
 make setup      # create venv, install deps via uv, install pre-commit hooks
-make test       # fast deterministic unit suite (179 tests, offline, mocked providers)
+make test       # fast deterministic unit suite (182 tests, offline, mocked providers)
 make lint       # ruff check + ruff format --check
 make typecheck  # mypy --strict
 make migrate    # alembic upgrade head (requires DATABASE_URL)
@@ -89,6 +89,21 @@ All untrusted execution goes through the `Sandbox` seam (`app/sandbox/interface.
 | `gvisor` *(default)* | Linux (or macOS via Colima/Lima with `runsc`) | Docker + gVisor `runsc` user-space kernel (`--network=none`, `cap_drop=ALL`, RO rootfs, non-root `10001:10001`) |
 | `remote_microvm` | **macOS, Windows, Linux** *(no local Docker)* | Ephemeral remote Firecracker / gVisor microVM service over HTTPS (`remote_endpoint` + `remote_api_key_env`) |
 | `docker_vm` *(explicit opt-in)* | macOS / Windows desktop Docker VM | Desktop hypervisor VM + full container hardening (`--network=none`, `cap_drop=ALL`, RO rootfs, `no-new-privileges`, caps) |
+
+### Running the Remote MicroVM / gVisor Gateway
+
+To keep your orchestrator OS-agnostic (macOS / Windows / serverless) while executing untrusted code inside real gVisor (`runsc`) containers on a Linux host:
+
+```bash
+# On a Linux + gVisor host:
+export SANDBOX_GATEWAY_TOKEN="change-me"
+uv run uvicorn app.sandbox.gateway:app --host 0.0.0.0 --port 8090
+
+# On macOS (or local Docker Compose stack):
+docker compose up -d          # starts Postgres+pgvector and the FastAPI orchestrator
+# Or run real gVisor natively on macOS via Colima:
+./scripts/setup_macos_colima_gvisor.sh
+```
 
 ### Configuration & Mixed Providers
 
@@ -176,20 +191,13 @@ When a hard gate fails (e.g., a candidate fixes the repro but breaks an existing
 
 ### Reproducing the 40-Instance Stratified SWE-bench Verified Evaluation
 
-Because gVisor (`runsc`) is Linux-only, run the turnkey setup and evaluation scripts on a Linux VM (Ubuntu/Debian with Docker):
+A deterministic, repo-stratified 40-instance slice across all 12 SWE-bench Verified repositories is committed at [`docs/benchmarks/swebench_verified_slice.json`](docs/benchmarks/swebench_verified_slice.json) (`seed=42`). Run it on Linux (`scripts/setup_linux_gvisor.sh`), macOS with Colima+gVisor (`scripts/setup_macos_colima_gvisor.sh`), or anywhere via `sandbox.backend: remote_microvm`:
 
 ```bash
-# 1. Provision Docker + gVisor (runsc) + uv on a Linux host
+# 1. Provision gVisor on Linux (or ./scripts/setup_macos_colima_gvisor.sh on macOS)
 ./scripts/setup_linux_gvisor.sh
 
-# 2. Build a deterministic, repo-stratified 40-instance slice
-uv run python -m app.eval.cli slice \
-  --input swebench_verified.jsonl \
-  --n 40 --seed 42 \
-  --manifest-out docs/benchmarks/swebench_verified_slice.json \
-  --jsonl-out eval_results/swebench_verified_40.jsonl
-
-# 3. Run the full pipeline under gVisor and generate SUMMARY.md + calibration.svg
+# 2. Fetch the 40-instance stratified slice & run the full pipeline + calibration
 export GEMINI_API_KEY=...   # or OPENAI_API_KEY / ANTHROPIC_API_KEY
 ./scripts/run_eval.sh eval_results/swebench_verified_40.jsonl app/config/default.yaml
 ```
@@ -212,8 +220,8 @@ uv run python -m app.eval.cli summarize \
 
 ## Testing Tiers
 
-- **`unit`** (`make test`): 179 deterministic, offline tests with mocked providers and fake sandboxes — runs under `pytest-randomly` to catch order dependence.
-- **`integration`** (`make test-int`): real Docker + gVisor (`runsc`) sandbox-escape tests, real Postgres + pgvector persistence tests, and live git-bisection acceptance tests (Linux only; skips cleanly if `runsc` is unavailable, never falls back to `runc`).
+- **`unit`** (`make test`): 182 deterministic, offline tests with mocked providers and fake sandboxes — runs under `pytest-randomly` to catch order dependence.
+- **`integration`** (`make test-int`): real Docker + gVisor (`runsc`) sandbox-escape tests, real Postgres + pgvector persistence tests, and live git-bisection acceptance tests (automated in [`.github/workflows/ci.yml`](.github/workflows/ci.yml); skips cleanly if `runsc` is unavailable, never falls back to `runc`).
 - **`eval`** (`make eval`): SWE-bench Verified (Python) and Multi-SWE-bench (Java) benchmarks on demand.
 
 ## References
