@@ -69,8 +69,11 @@ class GvisorSandbox:
     def _init_workspace_permissions(self) -> None:
         if not hasattr(self._client.containers, "create"):
             return
+        # gVisor's fsgofer drops CAP_CHOWN on mounted volume roots, so use chmod
+        # on the private per-run volume to make /workspace writable by the
+        # unprivileged non-root sandbox user (10001:10001).
         kwargs: dict[str, Any] = {
-            "command": ["chown", self._config.user, self._config.workspace_dir],
+            "command": ["chmod", "0777", self._config.workspace_dir],
             "network_mode": "none",
             "read_only": True,
             "volumes": {self._volume_name: {"bind": self._config.workspace_dir, "mode": "rw"}},
@@ -80,7 +83,10 @@ class GvisorSandbox:
         container = self._create_container(**kwargs)
         try:
             container.start()
-            container.wait(timeout=30)
+            result = container.wait(timeout=30)
+            if int(result.get("StatusCode", 0)) != 0:
+                err = container.logs(stdout=True, stderr=True).decode("utf-8", "replace")
+                raise RuntimeError(f"Failed to initialize sandbox workspace permissions: {err}")
         finally:
             container.remove(force=True)
 
