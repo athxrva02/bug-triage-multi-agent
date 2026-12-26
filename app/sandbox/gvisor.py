@@ -78,15 +78,8 @@ class GvisorSandbox:
         except Exception:
             self._client.volumes.create(name=self._volume_name)
 
-        anchor_cfg = self._config.model_copy(
-            update={
-                "cpu_limit": min(self._config.cpu_limit, 0.25),
-                "mem_limit": "128m",
-                "pids_limit": min(self._config.pids_limit, 16),
-            }
-        )
         anchor_kwargs = build_run_kwargs(
-            anchor_cfg,
+            self._config,
             _ANCHOR_CMD,
             workspace_volume=self._volume_name,
             network=False,
@@ -98,6 +91,12 @@ class GvisorSandbox:
         try:
             self._anchor = self._run_container(anchor_kwargs)
         except Exception:
+            if hasattr(self._client.containers, "list"):
+                with contextlib.suppress(Exception):
+                    for stale in self._client.containers.list(
+                        all=True, filters={"label": f"sbx.run_id={self._run_id}"}
+                    ):
+                        stale.remove(force=True)
             self.destroy()
             raise
 
