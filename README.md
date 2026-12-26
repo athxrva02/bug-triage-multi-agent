@@ -1,5 +1,7 @@
 # Automated Bug Triage & Reproduction Agent
 
+[![CI](https://github.com/athxrva02/bug-triage-multi-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/athxrva02/bug-triage-multi-agent/actions/workflows/ci.yml)
+
 A multi-agent system that ingests a bug report, triages it, reproduces it in a
 hardened sandbox, optionally bisects to the introducing commit, drafts a fix,
 validates it, and then either opens a **draft** pull request or **escalates to a
@@ -136,3 +138,7 @@ Built phase by phase per the spec; earlier acceptance checks gate later phases.
 
 SapFix (Meta), Getafix (Meta), AutoCodeRover / SpecRover, SWE-agent, SWE-bench
 Verified, Multi-SWE-bench, and gVisor. See `docs/spec.md` for full citations.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).

@@ -7,7 +7,7 @@ setup:
 
 # Unit tier only (mocked providers, no Docker); the fast loop.
 test:
-	uv run pytest -m "unit"
+	uv run pytest
 
 # Integration tier (requires Docker + runsc installed).
 test-int:
