@@ -14,9 +14,13 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import os
+import shutil
+import sys
+import tempfile
 import time
 import uuid
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import requests
@@ -26,7 +30,25 @@ from app.sandbox.interface import RunResult, Workspace
 
 _FILE_IO_TIMEOUT = 60
 _B64_CHUNK_CHARS = 64_000
-_ANCHOR_CMD = ["sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600; done"]
+_DEFAULT_GIT_ENV: dict[str, str] = {
+    "GIT_CONFIG_COUNT": "1",
+    "GIT_CONFIG_KEY_0": "safe.directory",
+    "GIT_CONFIG_VALUE_0": "*",
+}
+
+
+def _workspace_parent_dir() -> Path:
+    """Return a host directory reachable by the Docker daemon for workspace bind mounts."""
+    override = os.environ.get("SANDBOX_WORKSPACE_ROOT")
+    if override:
+        base = Path(override)
+    elif sys.platform == "darwin":
+        # Colima and Docker Desktop share $HOME into the Linux VM, whereas /var/folders may not be.
+        base = Path.home() / ".cache" / "bug-triage-sbx"
+    else:
+        base = Path(tempfile.gettempdir()) / "bug-triage-sbx"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
 
 
 class GvisorSandbox:
@@ -47,59 +69,24 @@ class GvisorSandbox:
         self._client = docker_client
         self._run_id = run_id or uuid.uuid4().hex[:12]
         self._volume_name = f"sbx-workspace-{self._run_id}"
+        self._host_dir: Path | None = None
         self._workspace: Workspace | None = None
-        self._anchor: Any | None = None
 
     def prepare(self, repo: str, ref: str) -> Workspace:
-        """Create the isolated workspace volume for ``repo`` at ``ref``.
+        """Create the isolated persistent workspace directory for ``repo`` at ``ref``.
 
-        Provisions a size-capped tmpfs-backed Docker volume owned by the
-        unprivileged sandbox user (``config.user``, mode ``0755``) so non-root
-        gVisor containers can write strictly inside the workspace without
-        running any root init container or relaxing rootfs read-only isolation.
-
-        Also starts a minimal, hardened sleep-only anchor container holding the
-        volume mounted for the lifetime of the sandbox. Docker unmounts (and
-        destroys) ``type=tmpfs`` local volumes when the active container count
-        drops to zero; the anchor keeps the mount alive across ephemeral
-        ``run()`` containers until :meth:`destroy` tears both down.
+        Creates a dedicated per-sandbox host directory with world-writable mode
+        (``0777``) and bind-mounts it at ``config.workspace_dir`` for every
+        ephemeral ``runsc`` container. This persists files cleanly across
+        ephemeral containers (unlike Docker ``type=tmpfs`` volumes, which Linux
+        unmounts and wipes when zero containers hold them) without ever running
+        a root init container or relaxing rootfs read-only isolation.
         """
-        uid, gid = self._parse_user_ids()
-        try:
-            self._client.volumes.create(
-                name=self._volume_name,
-                driver="local",
-                driver_opts={
-                    "type": "tmpfs",
-                    "device": "tmpfs",
-                    "o": f"size=2g,uid={uid},gid={gid},mode=0755",
-                },
-            )
-        except Exception:
-            self._client.volumes.create(name=self._volume_name)
-
-        anchor_kwargs = build_run_kwargs(
-            self._config,
-            _ANCHOR_CMD,
-            workspace_volume=self._volume_name,
-            network=False,
-        )
-        anchor_kwargs["labels"] = {
-            "sbx.role": "workspace-anchor",
-            "sbx.run_id": self._run_id,
-        }
-        try:
-            self._anchor = self._run_container(anchor_kwargs)
-        except Exception:
-            if hasattr(self._client.containers, "list"):
-                with contextlib.suppress(Exception):
-                    for stale in self._client.containers.list(
-                        all=True, filters={"label": f"sbx.run_id={self._run_id}"}
-                    ):
-                        stale.remove(force=True)
-            self.destroy()
-            raise
-
+        parent = _workspace_parent_dir()
+        ws_path = Path(tempfile.mkdtemp(prefix=f"sbx-ws-{self._run_id}-", dir=parent))
+        ws_path.chmod(0o777)
+        self._host_dir = ws_path
+        self._volume_name = str(ws_path)
         self._workspace = Workspace(repo=repo, ref=ref, volume=self._volume_name)
         return self._workspace
 
@@ -121,11 +108,12 @@ class GvisorSandbox:
         extra_env: dict[str, str] | None = None,
     ) -> RunResult:
         """Execute ``cmd`` in a fresh hardened container; destroy it afterwards."""
-        cfg = (
-            self._config.model_copy(update={"env": {**self._config.env, **extra_env}})
-            if extra_env
-            else self._config
-        )
+        merged_env = dict(self._config.env)
+        if "GIT_CONFIG_COUNT" not in merged_env:
+            merged_env.update(_DEFAULT_GIT_ENV)
+        if extra_env:
+            merged_env.update(extra_env)
+        cfg = self._config.model_copy(update={"env": merged_env})
         kwargs = build_run_kwargs(cfg, cmd, workspace_volume=self._volume_name, network=network)
         started = time.monotonic()
         container = self._run_container(kwargs)
@@ -197,28 +185,25 @@ class GvisorSandbox:
                 raise OSError(f"Failed to write {path!r}: {res.stderr or res.stdout}")
 
     def destroy(self) -> None:
-        """Remove the anchor container and workspace volume."""
-        if self._anchor is not None:
-            with contextlib.suppress(Exception):
-                self._anchor.remove(force=True)
-            self._anchor = None
-        try:
-            self._client.volumes.get(self._volume_name).remove(force=True)
-        except AttributeError:
-            # Fake/minimal clients may hand back the created volume directly.
-            for vol in getattr(self._client.volumes, "created", []):
-                if vol.name == self._volume_name:
-                    vol.remove(force=True)
+        """Clean up all files inside the sandbox workspace and remove the host directory."""
+        if self._host_dir is not None:
+            if self._host_dir.exists() and any(self._host_dir.iterdir()):
+                # Files created inside the container are owned by config.user (10001:10001),
+                # so clear contents as 10001:10001 before removing the host directory.
+                with contextlib.suppress(Exception):
+                    self.run(
+                        [
+                            "sh",
+                            "-c",
+                            'find "$1" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +',
+                            "_",
+                            self._config.workspace_dir,
+                        ],
+                        timeout=30,
+                    )
+            shutil.rmtree(self._host_dir, ignore_errors=True)
+            self._host_dir = None
         self._workspace = None
-
-    def _parse_user_ids(self) -> tuple[int, int]:
-        parts = self._config.user.split(":", 1)
-        try:
-            uid = int(parts[0])
-            gid = int(parts[1]) if len(parts) == 2 else uid
-            return uid, gid
-        except ValueError:
-            return 0, 0
 
     def _abs(self, path: str) -> str:
         p = PurePosixPath(path)

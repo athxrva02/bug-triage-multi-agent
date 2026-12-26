@@ -8,6 +8,7 @@ test; here we assert the backend *passes the hardening through* and cleans up.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -54,14 +55,9 @@ class FakeContainers:
     def __init__(self, container: FakeContainer) -> None:
         self._container = container
         self.run_calls: list[dict[str, Any]] = []
-        self.anchor_container: FakeContainer | None = None
 
     def run(self, image: str, **kwargs: Any) -> FakeContainer:
         self.run_calls.append({"image": image, **kwargs})
-        labels = kwargs.get("labels") or {}
-        if labels.get("sbx.role") == "workspace-anchor":
-            self.anchor_container = FakeContainer()
-            return self.anchor_container
         return self._container
 
 
@@ -81,23 +77,27 @@ class FakeDockerClient:
         self.volumes = FakeVolumes()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_ws_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SANDBOX_WORKSPACE_ROOT", str(tmp_path))
+
+
 @pytest.fixture
 def client() -> FakeDockerClient:
     return FakeDockerClient(FakeContainer(exit_code=0, stdout=b"ok\n", stderr=b"warn\n"))
 
 
-def test_prepare_creates_volume_and_hardened_anchor(client: FakeDockerClient) -> None:
+def test_prepare_creates_writable_workspace_dir(
+    client: FakeDockerClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SANDBOX_WORKSPACE_ROOT", str(tmp_path))
     sbx = GvisorSandbox(SandboxConfig(), client)
-    sbx.prepare("octo/repo", "abc123")
-    assert len(client.volumes.created) == 1
-    assert client.containers.anchor_container is not None
-    assert client.containers.anchor_container.removed is False
-    anchor_call = client.containers.run_calls[0]
-    assert anchor_call["runtime"] == "runsc"
-    assert anchor_call["network_mode"] == "none"
-    assert anchor_call["cap_drop"] == ["ALL"]
-    assert anchor_call["read_only"] is True
-    assert anchor_call["labels"]["sbx.role"] == "workspace-anchor"
+    ws = sbx.prepare("octo/repo", "abc123")
+    ws_path = Path(ws.volume)
+    assert ws_path.is_dir()
+    assert ws_path.parent == tmp_path
+    sbx.destroy()
+    assert not ws_path.exists()
 
 
 def test_run_launches_container_with_hardening(client: FakeDockerClient) -> None:
@@ -150,13 +150,18 @@ def test_timeout_marks_timed_out_and_stops_container() -> None:
     assert container.removed is True
 
 
-def test_destroy_removes_anchor_and_workspace_volume(client: FakeDockerClient) -> None:
+def test_destroy_removes_workspace_dir(
+    client: FakeDockerClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SANDBOX_WORKSPACE_ROOT", str(tmp_path))
     sbx = GvisorSandbox(SandboxConfig(), client)
-    sbx.prepare("octo/repo", "abc123")
+    ws = sbx.prepare("octo/repo", "abc123")
+    ws_path = Path(ws.volume)
+    (ws_path / "dummy.txt").write_text("hi")
     sbx.destroy()
-    assert client.containers.anchor_container is not None
-    assert client.containers.anchor_container.removed is True
-    assert client.volumes.created[0].removed is True
+    assert not ws_path.exists()
+    # Cleanup container ran with full hardening before host rmtree.
+    assert client.containers.run_calls[-1]["runtime"] == "runsc"
 
 
 def test_read_file_and_write_file_execute_inside_hardened_container() -> None:
