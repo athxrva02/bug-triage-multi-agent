@@ -20,6 +20,8 @@ on:
         type: choice
         options:
           - app/config/eval_groq.yaml
+          - app/config/eval_groq_qwen.yaml
+          - app/config/eval_groq_20b.yaml
           - app/config/eval_gemini.yaml
 
 permissions:
