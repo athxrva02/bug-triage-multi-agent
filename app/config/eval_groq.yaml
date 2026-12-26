@@ -1,0 +1,67 @@
+# Groq evaluation configuration for SWE-bench Verified (gVisor sandbox).
+# Uses openai/gpt-oss-120b for iterative patch repair/selection and
+# openai/gpt-oss-20b for fast localization and patch review.
+# Tuned for Groq free-tier TPM limits (compact 14k-char context, k=1, 1 repair turn).
+# Credentials come from GROQ_API_KEY in the environment — never stored here.
+database_url: postgresql+psycopg://localhost:5432/triage
+
+agents:
+  triage:
+    provider: openai_compatible
+    endpoint: "https://api.groq.com/openai/v1"
+    model: "openai/gpt-oss-20b"
+    api_key_env: GROQ_API_KEY
+    temperature: 0.1
+    max_tokens: 1024
+  reproduction:
+    provider: openai_compatible
+    endpoint: "https://api.groq.com/openai/v1"
+    model: "openai/gpt-oss-20b"
+    api_key_env: GROQ_API_KEY
+    temperature: 0.1
+    max_tokens: 2048
+  fix:
+    provider: openai_compatible
+    endpoint: "https://api.groq.com/openai/v1"
+    model: "openai/gpt-oss-120b"
+    api_key_env: GROQ_API_KEY
+    temperature: 0.2
+    max_tokens: 4096
+  selection:
+    provider: openai_compatible
+    endpoint: "https://api.groq.com/openai/v1"
+    model: "openai/gpt-oss-120b"
+    api_key_env: GROQ_API_KEY
+    temperature: 0.1
+    max_tokens: 512
+  reviewer:
+    provider: openai_compatible
+    endpoint: "https://api.groq.com/openai/v1"
+    model: "openai/gpt-oss-20b"
+    api_key_env: GROQ_API_KEY
+    temperature: 0.1
+    max_tokens: 512
+  embedding:
+    provider: ollama
+    endpoint: "http://localhost:11434"
+    model: "nomic-embed-text"
+
+sandbox:
+  backend: gvisor
+  image: "python:3.12-slim"
+  runtime: "runsc"
+  cpu_limit: 2.0
+  mem_limit: "4g"
+  pids_limit: 512
+  timeout_seconds: 300
+
+fix:
+  k: 1
+  max_repair_turns: 1
+  max_context_chars: 14000
+reproduction:
+  n_runs: 2
+bisection:
+  max_skip_ratio: 0.5
+confidence:
+  threshold: 0.7

@@ -144,3 +144,20 @@ def test_sandbox_config_passes_environment_and_eval_gemini_yaml_loads() -> None:
     assert settings.agents.fix.provider == "gemini"
     assert settings.agents.fix.api_key_env == "GEMINI_API_KEY"
     assert settings.sandbox.backend == "gvisor"
+
+    groq_settings = load_settings(Path("app/config/eval_groq.yaml"))
+    assert groq_settings.agents.fix.provider == "openai_compatible"
+    assert groq_settings.agents.fix.endpoint == "https://api.groq.com/openai/v1"
+    assert groq_settings.agents.fix.api_key_env == "GROQ_API_KEY"
+    assert groq_settings.fix.max_context_chars <= 16_000
+
+
+def test_groq_duration_rate_limit_header_parsing() -> None:
+    import httpx
+    from app.providers.hosted import _parse_duration_seconds, _retry_delay
+
+    assert _parse_duration_seconds("4.2s") == 4.2
+    assert _parse_duration_seconds("1m5s") == 65.0
+    assert _parse_duration_seconds("500ms") == 0.5
+    resp = httpx.Response(429, headers={"x-ratelimit-reset-tokens": "3.5s"})
+    assert _retry_delay(resp, default=1.0) == 3.5
