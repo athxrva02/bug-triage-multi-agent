@@ -44,9 +44,9 @@ def _workspace_parent_dir() -> Path:
         base = Path(override)
     elif sys.platform == "darwin":
         # Colima and Docker Desktop share $HOME into the Linux VM, whereas /var/folders may not be.
-        base = Path.home() / ".cache" / "bug-triage-sbx"
+        base = Path.home() / ".cache" / "vivarium-sbx"
     else:
-        base = Path(tempfile.gettempdir()) / "bug-triage-sbx"
+        base = Path(tempfile.gettempdir()) / "vivarium-sbx"
     base.mkdir(parents=True, exist_ok=True)
     return base
 

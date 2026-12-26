@@ -128,7 +128,7 @@ def create_app(
     webhook_trigger_label: str = "auto-triage",
     max_concurrent_runs: int = 4,
 ) -> FastAPI:
-    app = FastAPI(title="Bug Triage Orchestrator")
+    app = FastAPI(title="Vivarium")
     semaphore = threading.Semaphore(max(1, max_concurrent_runs))
 
     @app.get("/healthz")

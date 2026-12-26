@@ -1,7 +1,7 @@
 [project]
-name = "bug-triage-agent"
+name = "vivarium"
 version = "0.1.0"
-description = "Automated multi-agent bug triage, reproduction, and repair system with a safe autonomous triage-to-patch loop."
+description = "Vivarium — a sealed gVisor enclosure for deterministic bug reproduction, bisection, SBFL fault localization, and confidence-gated automated repair."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
