@@ -74,9 +74,10 @@ class GvisorSandbox:
         # Docker's archive API, avoiding any root process execution inside the
         # sandbox and bypassing gVisor fsgofer mountpoint chown restrictions.
         uid, gid = self._parse_user_ids()
+        ws = PurePosixPath(self._config.workspace_dir)
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w") as tar:
-            info = tarfile.TarInfo(name=".")
+            info = tarfile.TarInfo(name=ws.name)
             info.type = tarfile.DIRTYPE
             info.mode = 0o755
             info.uid = uid
@@ -86,7 +87,7 @@ class GvisorSandbox:
 
         container = self._create_container(**self._helper_create_kwargs("rw"))
         try:
-            container.put_archive(self._config.workspace_dir, archive.read())
+            container.put_archive(str(ws.parent), archive.read())
         finally:
             container.remove(force=True)
 

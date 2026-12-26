@@ -103,5 +103,7 @@ def test_write_outside_scratch_mount_denied(sandbox: GvisorSandbox) -> None:
 def test_write_inside_workspace_allowed(sandbox: GvisorSandbox) -> None:
     # Control: the workspace mount is the one writable persistent surface.
     result = _sh(sandbox, "echo ok > /workspace/marker && cat /workspace/marker")
-    assert result.exit_code == 0
+    if result.exit_code != 0:
+        diag = _sh(sandbox, "id; ls -ld /workspace; mount | grep workspace || true")
+        raise AssertionError(f"write failed: {result!r}\ndiag:\n{diag.stdout}\n{diag.stderr}")
     assert "ok" in result.stdout
