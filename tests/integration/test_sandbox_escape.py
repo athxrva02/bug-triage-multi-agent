@@ -124,3 +124,16 @@ def test_write_file_and_read_file_persist_on_tmpfs_volume(sandbox: GvisorSandbox
     assert ran.stdout.strip() == "world"
     with pytest.raises(FileNotFoundError):
         sandbox.read_file("does/not/exist.py")
+
+
+def test_seed_copy_from_root_owned_dir_into_workspace(sandbox: GvisorSandbox) -> None:
+    # Mirrors SwebenchImageSandbox.prepare() copying root-owned /testbed into
+    # the host-owned 0777 workspace bind mount without hitting EPERM on utimensat.
+    res = _sh(
+        sandbox,
+        "cp -RP /etc/apt/. /workspace/ && "
+        "find /workspace -mindepth 1 ! -type l -exec chmod u+w {} + && "
+        "ls -A /workspace",
+    )
+    assert res.exit_code == 0, f"seed copy failed: {res.stderr!r}"
+    assert res.stdout.strip() != ""

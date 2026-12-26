@@ -289,7 +289,7 @@ class SwebenchImageSandbox:
             [
                 "sh",
                 "-c",
-                "cp -a /testbed/. /mnt/ws/ && "
+                "cp -RP /testbed/. /mnt/ws/ && "
                 "find /mnt/ws -mindepth 1 ! -type l -exec chmod u+w {} +",
             ],
             workspace_volume=ws.volume,
