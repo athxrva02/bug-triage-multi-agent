@@ -7,6 +7,7 @@ live database; a request is what triggers a real run.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -26,7 +27,11 @@ def _build() -> FastAPI:
     session_factory = sessionmaker(create_engine(settings.database_url))
     orchestrator = build_orchestrator(settings, session_factory=session_factory)
     reader = SqlStore(session_factory)
-    return create_app(orchestrator.run, reader)
+    return create_app(
+        orchestrator.run,
+        reader,
+        webhook_secret=os.environ.get("GITHUB_WEBHOOK_SECRET"),
+    )
 
 
 app = _build()

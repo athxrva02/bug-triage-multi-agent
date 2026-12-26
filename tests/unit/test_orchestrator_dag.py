@@ -298,3 +298,61 @@ def test_escalation_report_is_self_contained() -> None:
     assert "repro" in report
     assert "gate" in report
     assert len(store.escalations) == 1
+
+
+def test_orchestrator_records_llm_usage_and_cost_on_agent_events() -> None:
+    from app.config.settings import ModelConfig
+    from app.providers.base import Completion, Message
+    from app.providers.client import LLMClient
+
+    class MeteredProvider:
+        def complete(self, messages, *, model, temperature, max_tokens, **kw) -> Completion:  # type: ignore[no-untyped-def]
+            return Completion(
+                text="ok",
+                model=model,
+                prompt_tokens=200,
+                completion_tokens=100,
+                latency_ms=15,
+            )
+
+    client = LLMClient(
+        MeteredProvider(),
+        ModelConfig(
+            provider="openai",
+            model="gpt-4o",
+            input_cost_per_1m=2.5,
+            output_cost_per_1m=10.0,
+        ),
+    )
+
+    class MeteredLocalize(FakeLocalize):
+        def localize(self, report, repro, bisection, sandbox) -> Localization:  # type: ignore[no-untyped-def]
+            client.complete([Message(role="user", content="localize")])
+            return Localization(locations=[])
+
+    store = InMemoryStore()
+    agents = Agents(
+        triage=FakeTriage(_triage_ok()),
+        reproduction=FakeReproduction(_repro()),
+        bisection=StubBisection(),
+        localize=MeteredLocalize(),
+        fix=FakeFix([_candidate()]),
+        validation=FakeValidation(_clean_validation()),
+    )
+    orch = Orchestrator(
+        agents=agents,
+        sandbox_factory=FakeSandbox,
+        store=store,
+        publisher=LocalDraftPRPublisher(),
+        threshold=0.7,
+        gate_config=GateConfig(),
+    )
+    outcome = orch.run(REPORT)
+    loc_exit = next(
+        e for e in store.events_for(outcome.run_id) if e.agent == "localize" and e.phase == "exit"
+    )
+    assert loc_exit.model == "gpt-4o"
+    assert loc_exit.tokens == 300
+    assert isinstance(loc_exit.signals.get("usage"), dict)
+    assert outcome.total_tokens == 300
+    assert outcome.cost_usd > 0.0

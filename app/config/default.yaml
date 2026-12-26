@@ -14,8 +14,23 @@ agents:
   reviewer: {provider: ollama, endpoint: "http://localhost:11434", model: "llama3.1:8b"}
   embedding: {provider: ollama, endpoint: "http://localhost:11434", model: "nomic-embed-text"}
 
+sandbox:
+  backend: gvisor           # gvisor | remote_microvm | docker_vm
+  image: "python:3.12-slim"
+  runtime: "runsc"
+  cpu_limit: 2.0
+  mem_limit: "2g"
+  pids_limit: 512
+  timeout_seconds: 300
+  # For platform-agnostic remote microVMs (macOS/Windows/Linux, no local Docker):
+  # backend: remote_microvm
+  # remote_endpoint: "https://sandbox.example.com/v1"
+  # remote_api_key_env: "SANDBOX_API_KEY"
+
 fix:
   k: 4                      # candidate patches per run
+  max_repair_turns: 2       # iterative repair turns with error feedback per candidate
+  max_context_chars: 32000  # character budget for localized source + bisection context
 reproduction:
   n_runs: 5                 # determinism check runs
 bisection:

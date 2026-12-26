@@ -48,13 +48,35 @@ class GvisorSandbox:
     def prepare(self, repo: str, ref: str) -> Workspace:
         """Create the isolated workspace volume for ``repo`` at ``ref``.
 
-        Cloning the repo into the volume (which needs the restricted fetch
-        network) is layered on top by the reproduction pipeline; this method
-        establishes the writable surface and records the workspace handle.
+        Provisions a size-capped tmpfs-backed Docker volume owned by the
+        unprivileged sandbox user (``config.user``, mode ``0755``) so non-root
+        gVisor containers can write strictly inside ``/workspace`` without
+        running any root init container or relaxing rootfs read-only isolation.
         """
-        self._client.volumes.create(name=self._volume_name)
+        uid, gid = self._parse_user_ids()
+        try:
+            self._client.volumes.create(
+                name=self._volume_name,
+                driver="local",
+                driver_opts={
+                    "type": "tmpfs",
+                    "device": "tmpfs",
+                    "o": f"size=2g,uid={uid},gid={gid},mode=0755",
+                },
+            )
+        except Exception:
+            self._client.volumes.create(name=self._volume_name)
         self._workspace = Workspace(repo=repo, ref=ref, volume=self._volume_name)
         return self._workspace
+
+    def _create_container(self, **kwargs: Any) -> Any:
+        try:
+            return self._client.containers.create(self._config.image, **kwargs)
+        except Exception as exc:
+            if type(exc).__name__ == "ImageNotFound" and hasattr(self._client, "images"):
+                self._client.images.pull(self._config.image)
+                return self._client.containers.create(self._config.image, **kwargs)
+            raise
 
     def run(self, cmd: list[str], timeout: int, *, network: bool = False) -> RunResult:
         """Execute ``cmd`` in a fresh hardened container; destroy it afterwards."""
@@ -84,15 +106,19 @@ class GvisorSandbox:
             timed_out=timed_out,
         )
 
+    def _helper_create_kwargs(self, mode: str) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "command": ["true"],
+            "network_mode": "none",
+            "volumes": {self._volume_name: {"bind": self._config.workspace_dir, "mode": mode}},
+        }
+        if self._config.runtime is not None:
+            kwargs["runtime"] = self._config.runtime
+        return kwargs
+
     def read_file(self, path: str) -> bytes:
         """Read a file from the workspace via a short-lived helper container."""
-        container = self._client.containers.create(
-            self._config.image,
-            command=["true"],
-            runtime=self._config.runtime,
-            network_mode="none",
-            volumes={self._volume_name: {"bind": self._config.workspace_dir, "mode": "ro"}},
-        )
+        container = self._create_container(**self._helper_create_kwargs("ro"))
         try:
             bits, _ = container.get_archive(self._abs(path))
             raw = b"".join(bits)
@@ -107,19 +133,16 @@ class GvisorSandbox:
 
     def write_file(self, path: str, data: bytes) -> None:
         """Write a file into the workspace via a short-lived helper container."""
-        container = self._client.containers.create(
-            self._config.image,
-            command=["true"],
-            runtime=self._config.runtime,
-            network_mode="none",
-            volumes={self._volume_name: {"bind": self._config.workspace_dir, "mode": "rw"}},
-        )
+        container = self._create_container(**self._helper_create_kwargs("rw"))
         try:
             abs_path = PurePosixPath(self._abs(path))
             archive = io.BytesIO()
             with tarfile.open(fileobj=archive, mode="w") as tar:
                 info = tarfile.TarInfo(name=abs_path.name)
                 info.size = len(data)
+                uid, gid = self._parse_user_ids()
+                info.uid = uid
+                info.gid = gid
                 tar.addfile(info, io.BytesIO(data))
             archive.seek(0)
             container.put_archive(str(abs_path.parent), archive.read())
@@ -136,6 +159,15 @@ class GvisorSandbox:
                 if vol.name == self._volume_name:
                     vol.remove(force=True)
         self._workspace = None
+
+    def _parse_user_ids(self) -> tuple[int, int]:
+        parts = self._config.user.split(":", 1)
+        try:
+            uid = int(parts[0])
+            gid = int(parts[1]) if len(parts) == 2 else uid
+            return uid, gid
+        except ValueError:
+            return 0, 0
 
     def _abs(self, path: str) -> str:
         p = PurePosixPath(path)

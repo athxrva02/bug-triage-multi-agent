@@ -91,6 +91,7 @@ def test_clean_bisect_reports_introducing_commit_and_files() -> None:
     assert outcome.skip_ratio == 0.0
     assert outcome.certainty == 1.0
     assert outcome.introducing_files == ["src/culprit.py"]
+    assert outcome.introducing_diff is not None
     assert outcome.good_ref == "v1.0"
 
 

@@ -21,9 +21,10 @@ from app.sandbox.interface import Sandbox
 from app.sandbox.profiles import profile_for
 
 _BISECT_TIMEOUT = 3600
+_MAX_BISECTION_DIFF_CHARS = 12_000
 _SCRIPT_PATH = "/workspace/bisect.sh"
 _LOG_PATH = "/workspace/bisect_log.txt"
-_FIRST_BAD_RE = re.compile(r"([0-9a-f]{7,40}) is the first bad commit")
+_FIRST_BAD_RE = re.compile(r"([0-9a-f]{7,40}) is the first '?bad'? commit")
 
 
 class StubBisectionAgent:
@@ -129,6 +130,7 @@ class GitBisectionAgent:
             bad_ref=bad_ref,
             introducing_commit=introducing,
             introducing_files=self._introducing_files(introducing, sandbox),
+            introducing_diff=self._introducing_diff(introducing, sandbox),
             skip_ratio=skip_ratio,
             conclusive=True,
         )
@@ -163,3 +165,15 @@ class GitBisectionAgent:
             ["git", "show", "--name-only", "--pretty=format:", sha], timeout=_BISECT_TIMEOUT
         )
         return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+    def _introducing_diff(self, sha: str, sandbox: Sandbox) -> str | None:
+        result = sandbox.run(
+            ["git", "show", "--stat", "--patch", "-m", "--first-parent", "-U3", sha],
+            timeout=_BISECT_TIMEOUT,
+        )
+        text = result.stdout.strip()
+        if not text:
+            return None
+        if len(text) > _MAX_BISECTION_DIFF_CHARS:
+            return text[:_MAX_BISECTION_DIFF_CHARS] + "\n... [truncated]"
+        return text

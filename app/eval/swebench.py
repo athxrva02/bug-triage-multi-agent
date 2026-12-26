@@ -13,9 +13,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httpx
 from pydantic import BaseModel, Field
 
 from app.agents.types import BugReport
+
+_HF_ROWS_URL = "https://datasets-server.huggingface.co/rows"
 
 
 class Instance(BaseModel):
@@ -34,6 +37,74 @@ def load_instances(path: str | Path) -> list[Instance]:
     """Load instances from a JSONL file (one instance per line)."""
     lines = Path(path).read_text().splitlines()
     return [Instance.model_validate(json.loads(line)) for line in lines if line.strip()]
+
+
+def _parse_fail_to_pass(raw: object) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed]
+        except json.JSONDecodeError:
+            return [raw]
+    return []
+
+
+def fetch_hf_swebench_instances(
+    *,
+    dataset: str = "princeton-nlp/SWE-bench_Verified",
+    config: str = "default",
+    split: str = "test",
+    page_size: int = 100,
+    client: httpx.Client | None = None,
+) -> list[Instance]:
+    """Fetch SWE-bench Verified rows via the public HuggingFace Datasets Server API."""
+    owns_client = client is None
+    http = client or httpx.Client(timeout=60.0)
+    instances: list[Instance] = []
+    offset = 0
+    try:
+        while True:
+            resp = http.get(
+                _HF_ROWS_URL,
+                params={
+                    "dataset": dataset,
+                    "config": config,
+                    "split": split,
+                    "offset": offset,
+                    "length": page_size,
+                },
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            rows = payload.get("rows") or []
+            if not rows:
+                break
+            for item in rows:
+                row = item.get("row") or {}
+                instances.append(
+                    Instance(
+                        instance_id=str(row["instance_id"]),
+                        repo=str(row["repo"]),
+                        base_commit=str(row["base_commit"]),
+                        problem_statement=str(row.get("problem_statement") or ""),
+                        fail_to_pass=_parse_fail_to_pass(
+                            row.get("FAIL_TO_PASS") or row.get("fail_to_pass")
+                        ),
+                        test_patch=str(row.get("test_patch") or ""),
+                        reference_patch=str(row.get("patch") or row.get("reference_patch") or ""),
+                    )
+                )
+            offset += len(rows)
+            total = int(payload.get("num_rows_total") or 0)
+            if total and offset >= total:
+                break
+    finally:
+        if owns_client:
+            http.close()
+    return instances
 
 
 def to_bug_report(instance: Instance) -> BugReport:

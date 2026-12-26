@@ -122,3 +122,111 @@ def test_malformed_llm_output_is_tolerated() -> None:
     )
     loc = agent.localize(REPORT, REPRO, NO_BISECTION, _NoSandbox())
     assert any(location.file == "src/handler.py" for location in loc.locations)
+
+
+class RecordingSearchProvider:
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self.messages: list[list[Message]] = []
+
+    def complete(
+        self,
+        messages: list[Message],
+        *,
+        model: str,
+        temperature: float,
+        max_tokens: int,
+        **kw: object,
+    ) -> Completion:
+        self.messages.append(list(messages))
+        return Completion(text=self._text, model=model)
+
+
+class RepoSandbox:
+    """Fake sandbox returning tracked files and git grep matches."""
+
+    def __init__(self, tracked_files: list[str], grep_stdout: str = "") -> None:
+        self._tracked = tracked_files
+        self._grep = grep_stdout
+        self.commands: list[list[str]] = []
+
+    def prepare(self, repo: str, ref: str):  # type: ignore[no-untyped-def]
+        return None
+
+    def run(self, cmd: list[str], timeout: int, *, network: bool = False):  # type: ignore[no-untyped-def]
+        from app.sandbox.interface import RunResult
+
+        self.commands.append(list(cmd))
+        if cmd[:2] == ["git", "ls-files"]:
+            return RunResult(
+                stdout="\n".join(self._tracked) + "\n",
+                stderr="",
+                exit_code=0,
+                duration=0.01,
+                timed_out=False,
+            )
+        if cmd[:2] == ["git", "grep"]:
+            return RunResult(
+                stdout=self._grep,
+                stderr="",
+                exit_code=0 if self._grep else 1,
+                duration=0.01,
+                timed_out=False,
+            )
+        return RunResult(stdout="", stderr="", exit_code=0, duration=0.01, timed_out=False)
+
+    def read_file(self, path: str) -> bytes:
+        return b""
+
+    def write_file(self, path: str, data: bytes) -> None:
+        return None
+
+    def destroy(self) -> None:
+        return None
+
+
+def test_repo_aware_search_filters_hallucinated_paths_and_injects_grep() -> None:
+    provider = RecordingSearchProvider(
+        '{"files": ["src/hallucinated.py", "handler.py", "src/util.py"]}'
+    )
+    sbx = RepoSandbox(
+        tracked_files=["src/pkg/handler.py", "src/util.py", "docs/guide.md"],
+        grep_stdout="src/pkg/handler.py:12:def parse_widget(raw):\n",
+    )
+    report = BugReport(
+        repo="octo/repo",
+        base_ref="v1",
+        source="manual",
+        title="parse_widget fails on empty input",
+        body="Calling `parse_widget` raises ValueError.",
+    )
+    agent = LLMLocalizeAgent(
+        LLMClient(provider, ModelConfig(provider="ollama", model="m")),
+        FakeCoverage(None),
+    )
+    loc = agent.localize(report, REPRO, NO_BISECTION, sbx)
+    files = [location.file for location in loc.locations]
+
+    assert "src/hallucinated.py" not in files
+    assert "src/pkg/handler.py" in files
+    assert "src/util.py" in files
+    assert any(cmd[:2] == ["git", "ls-files"] for cmd in sbx.commands)
+    assert any(cmd[:2] == ["git", "grep"] for cmd in sbx.commands)
+    user_prompt = provider.messages[0][1].content
+    assert "src/pkg/handler.py:12:def parse_widget(raw):" in user_prompt
+
+
+def test_line_level_sbfl_uses_max_per_file_so_bisection_prior_still_dominates() -> None:
+    # 50 covered lines in a noisy helper must NOT sum above the bisection prior (2.0).
+    cov = {f"src/noisy.py:{line}": (1, 1) for line in range(1, 51)}
+    cov["src/real.py:42"] = (1, 0)
+    spectrum = Spectrum(total_failed=1, total_passed=1, coverage=cov)
+    agent = LLMLocalizeAgent(_llm('{"files": ["src/noisy.py"]}'), FakeCoverage(spectrum))
+    bisection = BisectionOutcome(
+        introducing_commit="abc", conclusive=True, introducing_files=["src/culprit.py"]
+    )
+    loc = agent.localize(REPORT, REPRO, bisection, _NoSandbox())
+    assert loc.locations[0].file == "src/culprit.py"
+    # Between SBFL files, src/real.py (max ochiai 1.0) must beat src/noisy.py (max ~0.707)
+    real_loc = next(x for x in loc.locations if x.file == "src/real.py")
+    assert real_loc.symbol == "line 42"

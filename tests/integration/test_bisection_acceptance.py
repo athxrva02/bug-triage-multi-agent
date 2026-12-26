@@ -96,7 +96,7 @@ def test_known_regression_finds_the_introducing_commit(tmp_path: Path) -> None:
 
     output = _run_bisect(repo, bad=head, good=good0, script_path=script_path)
     found = parse_introducing_commit(output)
-    assert found is not None
+    assert found is not None, f"bisect output did not report first bad commit:\n{output}"
     assert introducing.startswith(found) or found.startswith(introducing[:12])
     assert skip_ratio_from_log(log.read_text()) == 0.0
 

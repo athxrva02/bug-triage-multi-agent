@@ -19,6 +19,7 @@ from sqlalchemy import (
     Integer,
     Numeric,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -127,6 +128,7 @@ class Bisection(Base):
 
 class IssueEmbedding(Base):
     __tablename__ = "issue_embeddings"
+    __table_args__ = (UniqueConstraint("repo", "issue_ref", name="uq_issue_embeddings_repo_ref"),)
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     repo: Mapped[str] = mapped_column(Text, nullable=False)

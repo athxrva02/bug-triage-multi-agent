@@ -2,142 +2,233 @@
 
 [![CI](https://github.com/athxrva02/bug-triage-multi-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/athxrva02/bug-triage-multi-agent/actions/workflows/ci.yml)
 
-A multi-agent system that ingests a bug report, triages it, reproduces it in a
-hardened sandbox, optionally bisects to the introducing commit, drafts a fix,
-validates it, and then either opens a **draft** pull request or **escalates to a
-human** with a structured, self-contained report. It targets arbitrary Python
-and Java GitHub repositories.
+A safe, audited multi-agent system that ingests a bug report (HTTP API or GitHub issue webhook), triages and deduplicates it via Postgres `pgvector`, reproduces it deterministically inside a **gVisor (`runsc`) sandbox**, optionally bisects to the introducing commit, localizes the fault with **Ochiai SBFL + bounded `git grep`**, drafts iterative `SEARCH`/`REPLACE` patches with fail-fast repro feedback, validates the patch, and either opens a **human-gated Draft PR** or **escalates** with a calibrated, self-contained report. Targets arbitrary **Python** and **Java** (Maven / Gradle) GitHub repositories.
 
-The headline is **the safe autonomous triage-to-patch loop with calibrated human
-escalation** — not git bisect. The two genuinely hard, load-bearing parts are
-(a) executing untrusted third-party and generated code safely, and (b) knowing
-when the system must *not* act and should hand off to a human.
+> Design spec: [`docs/spec.md`](docs/spec.md). Contributor & TDD conventions: [`CLAUDE.md`](CLAUDE.md).
 
-> Design spec: [`docs/spec.md`](docs/spec.md). Working conventions for
-> contributors (and Claude Code): [`CLAUDE.md`](CLAUDE.md).
+---
 
-## Safety rails (non-negotiable)
+## Non-Negotiable Safety Rails
 
-1. **All untrusted execution is sandboxed.** Every repo build, repro run, test
-   suite, and static-analysis pass runs in an ephemeral Docker container under
-   the **gVisor `runsc` runtime** — network off by default, all capabilities
-   dropped, read-only root, non-root user, resource-limited. Never `runc`.
-2. **Draft PRs only, human-gated.** No merges, no default-branch writes, no
-   force-push, no closing issues, no repo settings/permission changes.
-3. **No false bisection.** A high skip ratio is reported as *inconclusive* and
-   the pipeline falls back to in-tree localization. A wrong introducing commit is
-   worse than none.
-4. **No secrets in the repo.** Credentials are read from the environment only.
+1. **All untrusted execution is gVisor-sandboxed.** Every build, repro script, coverage run, `git bisect`, test suite, and lint check executes in an ephemeral Docker container under `--runtime=runsc` — network disabled by default, all Linux capabilities dropped, read-only rootfs, non-root user, PID/memory/CPU caps. Never falls back to `runc`.
+2. **Draft PRs only, human-gated.** `GitHubDraftPRPublisher` hardcodes `draft=True`, creates a dedicated `triage/fix-<issue>` branch via Git Data API, never writes to default/protected branches, never force-pushes, and never merges or closes issues.
+3. **Reward-hacking & path-traversal defenses.** Candidate edits (both `SEARCH`/`REPLACE` and unified-diff fallback) are blocked from modifying the reproduction harness (`repro_test.py` / `ReproTest.java`), `.git/*`, or parent-directory traversal paths, and `ValidationAgent` re-materializes the repro script *after* applying the patch.
+4. **No false bisection.** Flaky reproductions (`reproduce_rate < 1.0`) never enter bisection; high skip ratios (`skip_ratio > max_skip_ratio`) are marked inconclusive and fall back to SBFL + code-search localization.
+5. **No secrets in repo or config.** Credentials (`OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`) are resolved from environment variables only.
 
-## Architecture
+---
 
-Five agents behind an orchestrator that runs them as an audited DAG state
-machine. Every node writes an append-only `agent_events` row on entry and exit.
+## Architecture & Safety Boundaries
 
+```mermaid
+flowchart LR
+    Ingest["HTTP API / GitHub Webhook (HMAC-SHA256)"] --> Queue["Async Worker (202 Accepted)"]
+    Queue --> Triage["Triage Agent + pgvector Dedup"]
+    Triage -->|Duplicate >= 0.9| Escalate["Calibrated Escalation Report"]
+    Triage --> Repro["Reproduction Agent (N-run determinism)"]
+    Repro -->|Not reproduced| Escalate
+    Repro --> Bisect["Skip-Aware Git Bisect (exit 125 on build fail)"]
+    Bisect --> Localize["Localize Agent (Ochiai SBFL + git grep + LLM)"]
+    Localize --> Fix["Iterative LLMFixAgent (AST context, SEARCH/REPLACE, fail-fast repro)"]
+    Fix --> Validate["Validation Agent (repro + suite + scoped lint + LLM Reviewer)"]
+    Validate --> Gate{"Measurable Confidence Gate"}
+    Gate -->|"Pass hard gates & composite >= threshold"| DraftPR["GitHub Draft PR Publisher (draft=True)"]
+    Gate -->|"Hard-gate fail or low confidence"| Escalate
+
+    subgraph GVisor["gVisor Sandbox Boundary (--runtime=runsc, --network=none)"]
+        Repro
+        Bisect
+        Localize
+        Fix
+        Validate
+    end
+
+    subgraph ControlPlane["Control Plane (Host / Cloud)"]
+        Providers["LLM & Embedding Providers (Ollama / OpenAI / Gemini / Anthropic)"]
+        DB["Postgres + pgvector (runs, append-only agent_events, patches, issue_embeddings)"]
+    end
+
+    Fix -.-> Providers
+    Localize -.-> Providers
+    Triage -.-> DB
+    Queue -.-> DB
 ```
-bug report → Triage → Reproduction → ⟨regression?⟩ → Bisection ┐
-                                            └→ SBFL / code-search┴→ Localize
-                                                                      → Fix (k candidates → Selection)
-                                                                      → Validation (repro + suite + lint + Reviewer)
-                                                                      → ⟨confidence gate⟩ → draft PR  |  ESCALATE
-```
 
-Any hard-gate failure or a composite confidence below the calibrated threshold
-routes to a self-contained escalation report.
+### Module Layout
 
-| Layer | Location |
-|---|---|
-| Sandbox interface + gVisor/Docker backend | `app/sandbox/` |
-| Agents (triage, reproduction, bisection, localize, fix, validation) | `app/agents/` |
-| Orchestrator: DAG, confidence gate, escalation, HTTP surface | `app/orchestrator/` |
-| Provider adapters (LLM / embeddings) | `app/providers/` |
-| GitHub client (read + draft PR only) | `app/vcs/` |
-| Postgres schema, migrations, repositories | `app/db/` |
-| SWE-bench / Multi-SWE-bench eval + metrics | `app/eval/` |
-| Per-agent model + threshold config | `app/config/` |
+| Layer | Location | Key Capabilities |
+|---|---|---|
+| Sandbox & Profiles | `app/sandbox/` | `Sandbox` protocol, pluggable factory (`gvisor`, OS-agnostic `remote_microvm`, explicit `docker_vm`), Python & JVM (Maven/Gradle) execution profiles |
+| Triage & Dedup | `app/agents/triage.py` | Taxonomy classification, severity rules, `PgVectorDuplicateFinder` (cosine similarity + auto-indexing) |
+| Reproduction & Bisection | `app/agents/reproduction.py`, `app/agents/bisection.py` | N-run determinism check, regression probe, skip-aware `git bisect run` capturing `introducing_diff` |
+| Fault Localization & SBFL | `app/agents/localize.py`, `app/agents/sbfl.py`, `app/agents/coverage.py` | In-sandbox Python `coverage` + Java JaCoCo XML collectors, Ochiai ranking, `git ls-files` + `git grep` verification |
+| Code-Aware Iterative Fix | `app/agents/fix.py` | AST/windowed source assembly, 3-tier atomic `SEARCH`/`REPLACE` applier, fail-fast repro gate, `max_repair_turns` error feedback |
+| Validation & Confidence | `app/agents/validation.py`, `app/orchestrator/confidence.py` | Fresh patch application, repro + full suite + scoped `ruff` check, LLM reviewer verdict, hard-gate + weighted composite |
+| Providers & Cost Tracking | `app/providers/` | Local `OllamaProvider` + hosted `OpenAICompatibleProvider`, `GeminiProvider`, `AnthropicProvider` with 429/5xx backoff and `contextvars` token/USD tracking |
+| Orchestrator & HTTP API | `app/orchestrator/` | Hand-rolled audited DAG, async `POST /runs` (`202`), `GET /runs/{id}/events`, HMAC-verified `POST /webhooks/github` |
+| Draft PR Publisher | `app/vcs/publisher.py` | `LocalDraftPRPublisher` (default) and `GitHubDraftPRPublisher` (Git Data API, `draft=True`, non-default branches) |
+| Eval & Calibration | `app/eval/`, `scripts/` | Stratified SWE-bench Verified slice CLI, JSONL result logging, threshold sweep, SVG calibration plot, Linux+gVisor scripts |
 
-## Requirements
+---
 
-- **Python 3.12+**, managed with [`uv`](https://docs.astral.sh/uv/).
-- **Docker** with the **gVisor `runsc` runtime** registered (Linux host) for the
-  sandbox — integration and eval tiers. gVisor is Linux-only; on macOS/Windows
-  those tiers skip cleanly rather than falling back to `runc`.
-- **Postgres** with the **`pgvector`** extension (run state, audit log, dedup).
-- An **Ollama** endpoint (or a hosted API by config) for the LLM-backed agents
-  (Phase 3+). The fast unit suite mocks all providers and needs none of this.
-
-## Getting started
+## Quick Start
 
 ```bash
-make setup      # create venv, install deps, install pre-commit hooks
-make test       # unit tier: fast, mocked providers, no Docker — the dev loop
-make lint       # ruff check + format --check
+make setup      # create venv, install deps via uv, install pre-commit hooks
+make test       # fast deterministic unit suite (182 tests, offline, mocked providers)
+make lint       # ruff check + ruff format --check
 make typecheck  # mypy --strict
-make migrate    # alembic upgrade head   (needs DATABASE_URL)
-make run        # start the FastAPI orchestrator (uvicorn)
+make migrate    # alembic upgrade head (requires DATABASE_URL)
+make run        # uvicorn app.orchestrator.main:app --reload
 ```
 
-Configuration lives in [`app/config/default.yaml`](app/config/default.yaml):
-per-agent provider/model/sampling, `fix.k`, `reproduction.n_runs`,
-`bisection.max_skip_ratio`, and `confidence.threshold`. Secrets are referenced by
-environment-variable name (`api_key_env`), never stored. `DATABASE_URL` overrides
-the configured database.
+### Pluggable Sandbox Backends (Platform-Agnostic)
 
-### HTTP surface
+All untrusted execution goes through the `Sandbox` seam (`app/sandbox/interface.py`), selectable by config in `app/config/default.yaml` without changing agent code (never silently falling back to `runc`):
 
+| `sandbox.backend` | OS Support | Isolation Boundary |
+|---|---|---|
+| `gvisor` *(default)* | Linux (or macOS via Colima/Lima with `runsc`) | Docker + gVisor `runsc` user-space kernel (`--network=none`, `cap_drop=ALL`, RO rootfs, non-root `10001:10001`) |
+| `remote_microvm` | **macOS, Windows, Linux** *(no local Docker)* | Ephemeral remote Firecracker / gVisor microVM service over HTTPS (`remote_endpoint` + `remote_api_key_env`) |
+| `docker_vm` *(explicit opt-in)* | macOS / Windows desktop Docker VM | Desktop hypervisor VM + full container hardening (`--network=none`, `cap_drop=ALL`, RO rootfs, `no-new-privileges`, caps) |
+
+### Running the Remote MicroVM / gVisor Gateway
+
+To keep your orchestrator OS-agnostic (macOS / Windows / serverless) while executing untrusted code inside real gVisor (`runsc`) containers on a Linux host:
+
+```bash
+# On a Linux + gVisor host:
+export SANDBOX_GATEWAY_TOKEN="change-me"
+uv run uvicorn app.sandbox.gateway:app --host 0.0.0.0 --port 8090
+
+# On macOS (or local Docker Compose stack):
+docker compose up -d          # starts Postgres+pgvector and the FastAPI orchestrator
+# Or run real gVisor natively on macOS via Colima:
+./scripts/setup_macos_colima_gvisor.sh
 ```
-POST /runs                     submit a bug report → run outcome
-GET  /runs/{id}                run status and confidence
-GET  /runs/{id}/escalation     the self-contained human-handoff report
-GET  /healthz
+
+### Configuration & Mixed Providers
+
+Per-agent models, sampling, repair turns, context budgets, and the calibrated confidence threshold live in [`app/config/default.yaml`](app/config/default.yaml). Swap any agent independently (for example, frontier model for `fix`/`selection`, fast model for `reproduction`/`reviewer`) by changing `provider`, `model`, and `api_key_env`:
+
+```yaml
+agents:
+  fix:
+    provider: gemini          # ollama | openai | openai_compatible | openrouter | vllm | gemini | anthropic
+    model: "gemini-2.5-pro"
+    api_key_env: "GEMINI_API_KEY"
+  reviewer:
+    provider: openai
+    model: "gpt-4o-mini"
+    api_key_env: "OPENAI_API_KEY"
 ```
 
-## Testing
+### HTTP Endpoints
 
-Three tiers, kept separate (markers in `pyproject.toml`):
+| Method & Path | Purpose |
+|---|---|
+| `POST /runs` | Enqueue a `BugReport` asynchronously (`202 Accepted` with `run_id`, `status: "queued"`) |
+| `GET /runs/{run_id}` | Poll current status (`queued` / `running` / `draft_pr` / `escalated` / `failed`), triage metadata, and confidence |
+| `GET /runs/{run_id}/events` | Inspect the append-only `agent_events` audit timeline (including per-node token usage, model, latency, and USD cost) |
+| `GET /runs/{run_id}/escalation` | Retrieve the self-contained human-handoff report for an escalated run |
+| `POST /webhooks/github` | HMAC-SHA256 (`X-Hub-Signature-256`) verified GitHub `issues` webhook (`auto-triage` label trigger -> `202 Accepted`) |
+| `GET /healthz` | Liveness check |
 
-- **`unit`** — mocked providers, no Docker. Deterministic and offline; the fast
-  loop and the pre-commit gate. `make test`.
-- **`integration`** — real Docker under `runsc`, real Postgres. Guarded to skip
-  with a clear reason when the runtime/DB is unavailable. `make test-int`.
-- **`eval`** — SWE-bench Verified (Python) and Multi-SWE-bench (Java); on demand,
-  excluded from the default run. `make eval`.
+---
 
-Development is TDD (red → green → refactor), small conventional commits, one
-logical change each. The sandbox-escape acceptance test (`tests/integration/`) is
-the gating security test for the whole project.
+## Sample End-to-End Traces
 
-## Build status
+### 1. Autonomous Draft PR Lifecycle
 
-Built phase by phase per the spec; earlier acceptance checks gate later phases.
+```bash
+# 1. Enqueue a bug report (non-blocking 202 Accepted)
+curl -s -X POST http://localhost:8000/runs \
+  -H "Content-Type: application/json" \
+  -d '{"repo":"octo/widget","base_ref":"main","source":"github_issue","source_ref":"#42","title":"IndexError on empty batch","body":"first([]) raises IndexError in src/mod.py:4"}'
+# -> 202 Accepted: {"run_id": "8c1e...", "status": "queued"}
 
-- [x] **Phase 1 — Sandbox & gVisor hardening.** `Sandbox` interface, ephemeral
-      hardened gVisor/Docker backend, hostile-payload escape acceptance test.
-- [x] **Phase 2 — End-to-end skeleton.** Full audited DAG, revert-only fix
-      (SapFix full-revert), confidence gate, escalation, draft-PR handoff,
-      Postgres schema + append-only audit log, SWE-bench harness + calibration
-      threshold sweep, FastAPI surface.
-- [x] **Phase 3 — Real LLM Fix & Localize** behind the provider interface.
-      Config-driven provider factory (Ollama default), SBFL (Ochiai) + LLM
-      code-search Localize with a bisection prior, k-candidate Fix with
-      suite-per-candidate and Selection, LLM Reviewer and repro synthesizer.
-- [x] **Phase 4 — Bisection accelerator** (bounded, skip-aware). Regression gate
-      (cited ref or older-tag probe), determinism-gated `git bisect run` whose
-      script exits 125 on build failure, skip-ratio tracking with inconclusive
-      fallback, and the introducing diff folded into localization as a prior.
-- [x] **Phase 5 — Java execution profile** + Multi-SWE-bench eval. Marker-file
-      language detection, Python and JVM execution profiles (Java commands adapt
-      to Maven vs. Gradle at runtime), profile-driven Reproduction/Validation/Fix/
-      Bisection, and the Multi-SWE-bench Java instance loader.
+# 2. Poll completion + audit events (tokens & cost tracked per node)
+curl -s http://localhost:8000/runs/8c1e...
+# -> {"run_id": "8c1e...", "status": "draft_pr", "severity": "high", "component": "runtime", "confidence": 0.91}
 
-> **gVisor is Linux-only.** The escape test and other integration/eval tiers are
-> written as real executable tests but skip on macOS/Windows; run them on a
-> Linux + gVisor host (CI) to turn the gating checks green.
+curl -s http://localhost:8000/runs/8c1e.../events
+# -> {"run_id": "8c1e...", "events": [
+#      {"agent": "triage",       "phase": "exit", "outputs": {"severity": "high", "component": "runtime"}},
+#      {"agent": "reproduction", "phase": "exit", "signals": {"reproduce_rate": 1.0}},
+#      {"agent": "bisection",    "phase": "exit", "signals": {"bisection_certainty": 1.0}},
+#      {"agent": "localize",     "phase": "exit", "signals": {"usage": {"total_tokens": 1840, "cost_usd": 0.0041}}},
+#      {"agent": "fix",          "phase": "exit", "signals": {"usage": {"calls": 2, "total_tokens": 9120, "cost_usd": 0.0312}}},
+#      {"agent": "validation",   "phase": "exit", "outputs": {"repro_after_patch_passes": true, "regression_free": true, "static_analysis_clean": 1.0, "reviewer_verdict": 0.92}}
+#    ]}
+```
+
+### 2. Calibrated Human Escalation (`GET /runs/{id}/escalation`)
+
+When a hard gate fails (e.g., a candidate fixes the repro but breaks an existing test) or the composite confidence falls below the calibrated threshold, the pipeline refuses to open a PR and persists a self-contained handoff report:
+
+```json
+{
+  "run_id": "3f9a...",
+  "reason": "gate_failed:regression_free",
+  "report": {
+    "reason": "gate_failed:regression_free",
+    "triage": {"severity": "high", "component": "runtime", "is_duplicate": false},
+    "repro": {"language": "python", "reproduced": true, "reproduce_rate": 1.0, "n_runs": 5},
+    "bisection": {"conclusive": true, "introducing_commit": "deadbeef...", "skip_ratio": 0.0},
+    "gate": {
+      "escalate": true,
+      "composite": 0.64,
+      "hard_gate_failures": ["regression_free"]
+    },
+    "candidates": [{"kind": "selected", "files_touched": 1, "lines_touched": 6, "repro_passed": true, "regression_free": false}]
+  }
+}
+```
+
+---
+
+## Benchmarks & Calibration (SWE-bench Verified)
+
+> **Policy:** No fabricated or extrapolated metrics are committed to this repository. Every published metric must be generated directly from a logged JSONL run artifact (`docs/benchmarks/results.jsonl`) produced under real Linux + gVisor (`runsc`) isolation.
+
+### Reproducing the 40-Instance Stratified SWE-bench Verified Evaluation
+
+A deterministic, repo-stratified 40-instance slice across all 12 SWE-bench Verified repositories is committed at [`docs/benchmarks/swebench_verified_slice.json`](docs/benchmarks/swebench_verified_slice.json) (`seed=42`). Run it on Linux (`scripts/setup_linux_gvisor.sh`), macOS with Colima+gVisor (`scripts/setup_macos_colima_gvisor.sh`), or anywhere via `sandbox.backend: remote_microvm`:
+
+```bash
+# 1. Provision gVisor on Linux (or ./scripts/setup_macos_colima_gvisor.sh on macOS)
+./scripts/setup_linux_gvisor.sh
+
+# 2. Fetch the 40-instance stratified slice & run the full pipeline + calibration
+export GEMINI_API_KEY=...   # or OPENAI_API_KEY / ANTHROPIC_API_KEY
+./scripts/run_eval.sh eval_results/swebench_verified_40.jsonl app/config/default.yaml
+```
+
+The CLI outputs three reproducible artifacts under `docs/benchmarks/`:
+- `results.jsonl` — per-instance `status`, `confidence`, `resolved`, `reproduced`, `patch_applied`, `duration_s`, `tokens`, `cost_usd`, `escalation_reason`, and `had_bisection_prior`.
+- `SUMMARY.md` — headline KPIs (repro rate, apply rate, `pass@1` resolve rate, cost per run & cost per resolved bug), resolve rate split by bisection prior, confidence threshold sweep table, and failure-mode taxonomy.
+- `calibration.svg` — autofix precision vs. recall curve across confidence thresholds with the precision-prioritized operating point (`min_precision=0.90`).
+
+You can also regenerate `SUMMARY.md` and `calibration.svg` offline from any saved JSONL log:
+
+```bash
+uv run python -m app.eval.cli summarize \
+  --results docs/benchmarks/results.jsonl \
+  --summary-out docs/benchmarks/SUMMARY.md \
+  --svg-out docs/benchmarks/calibration.svg
+```
+
+---
+
+## Testing Tiers
+
+- **`unit`** (`make test`): 182 deterministic, offline tests with mocked providers and fake sandboxes — runs under `pytest-randomly` to catch order dependence.
+- **`integration`** (`make test-int`): real Docker + gVisor (`runsc`) sandbox-escape tests, real Postgres + pgvector persistence tests, and live git-bisection acceptance tests (automated in [`.github/workflows/ci.yml`](.github/workflows/ci.yml); skips cleanly if `runsc` is unavailable, never falls back to `runc`).
+- **`eval`** (`make eval`): SWE-bench Verified (Python) and Multi-SWE-bench (Java) benchmarks on demand.
 
 ## References
 
-SapFix (Meta), Getafix (Meta), AutoCodeRover / SpecRover, SWE-agent, SWE-bench
-Verified, Multi-SWE-bench, and gVisor. See `docs/spec.md` for full citations.
+SapFix (Meta), Getafix (Meta), AutoCodeRover / SpecRover, SWE-agent, SWE-bench Verified, Multi-SWE-bench, and gVisor. See [`docs/spec.md`](docs/spec.md) for full citations.
 
 ## License
 

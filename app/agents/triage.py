@@ -9,11 +9,15 @@ escalation note rather than proceeding down the pipeline.
 
 from __future__ import annotations
 
+import logging
 from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel
 
 from app.agents.types import BugReport, DuplicateMatch, Severity, TriageRecord
+from app.providers.base import EmbeddingProvider
+
+logger = logging.getLogger(__name__)
 
 # Ordered most- to least-severe: first matching bucket wins.
 _SEVERITY_KEYWORDS: list[tuple[Severity, tuple[str, ...]]] = [
@@ -51,6 +55,77 @@ class NullDuplicateFinder:
         return []
 
 
+@runtime_checkable
+class IssueVectorIndex(Protocol):
+    """Persistence seam for pgvector issue embedding lookup and indexing."""
+
+    def search_similar(
+        self, repo: str, embedding: list[float], *, top_k: int = 5
+    ) -> list[DuplicateMatch]: ...
+
+    def upsert_issue_embedding(
+        self, repo: str, issue_ref: str, title: str, embedding: list[float]
+    ) -> None: ...
+
+
+class PgVectorDuplicateFinder:
+    """Semantic duplicate finder backed by ``EmbeddingProvider`` + Postgres ``pgvector``."""
+
+    def __init__(
+        self,
+        embedding_provider: EmbeddingProvider,
+        vector_index: IssueVectorIndex,
+        *,
+        model: str,
+        top_k: int = 5,
+    ) -> None:
+        self._embedder = embedding_provider
+        self._index = vector_index
+        self._model = model
+        self._top_k = top_k
+
+    def find(self, report: BugReport) -> list[DuplicateMatch]:
+        text = f"{report.title}\n{report.body}".strip()
+        if not text:
+            return []
+        try:
+            vectors = self._embedder.embed([text], model=self._model)
+            if not vectors:
+                return []
+            try:
+                matches = self._index.search_similar(
+                    report.repo,
+                    vectors[0],
+                    top_k=self._top_k,
+                    exclude_issue_ref=report.source_ref,  # type: ignore[call-arg]
+                )
+            except TypeError:
+                matches = self._index.search_similar(report.repo, vectors[0], top_k=self._top_k)
+        except Exception:
+            logger.warning("pgvector duplicate lookup failed; falling back to empty matches")
+            return []
+        # Exclude exact self-match if the incoming issue was already indexed.
+        if report.source_ref:
+            matches = [m for m in matches if m.issue_ref != report.source_ref]
+        return matches
+
+    def index_issue(self, report: BugReport) -> None:
+        """Persist the report's embedding so future reports can match against it."""
+        if not report.source_ref:
+            return
+        text = f"{report.title}\n{report.body}".strip()
+        if not text:
+            return
+        try:
+            vectors = self._embedder.embed([text], model=self._model)
+            if vectors:
+                self._index.upsert_issue_embedding(
+                    report.repo, report.source_ref, report.title, vectors[0]
+                )
+        except Exception:
+            logger.warning("pgvector issue indexing failed; continuing without indexing")
+
+
 class RuleBasedTriageAgent:
     """Keyword severity + taxonomy component mapping + duplicate short-circuit."""
 
@@ -73,6 +148,8 @@ class RuleBasedTriageAgent:
         matches = self.duplicate_finder.find(report)
         top = matches[0] if matches else None
         is_duplicate = top is not None and top.score >= self._duplicate_threshold
+        if not is_duplicate and hasattr(self.duplicate_finder, "index_issue"):
+            self.duplicate_finder.index_issue(report)
 
         return TriageRecord(
             severity=severity,

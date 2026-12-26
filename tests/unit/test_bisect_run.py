@@ -55,6 +55,9 @@ def test_parse_introducing_commit_from_bisect_output() -> None:
         "commit abcdef1234567890abcdef1234567890abcdef12\n"
     )
     assert parse_introducing_commit(output) == "abcdef1234567890abcdef1234567890abcdef12"
+    # Git 2.47+ wraps the term in single quotes: "is the first 'bad' commit"
+    quoted = "a2ab8a7701fd8208f5b8cc737a83a1c6505c6ded is the first 'bad' commit\n"
+    assert parse_introducing_commit(quoted) == "a2ab8a7701fd8208f5b8cc737a83a1c6505c6ded"
 
 
 def test_parse_introducing_commit_returns_none_when_absent() -> None:

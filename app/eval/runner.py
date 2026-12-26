@@ -2,8 +2,8 @@
 
 Drives the pipeline over a slice of instances, guaranteeing every instance
 produces a result and none crash the orchestrator. Collects the metrics the spec
-asks for: resolve rate, draft-PR vs. escalation counts, and median wall-clock
-time from ingestion to draft-PR-or-escalation.
+asks for: resolve rate, draft-PR vs. escalation counts, repro/apply rates,
+token/cost accounting, failure modes, and median wall-clock time.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import statistics
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 from pydantic import BaseModel
 
@@ -29,6 +30,12 @@ class EvalResult(BaseModel):
     confidence: float | None
     resolved: bool
     duration_s: float
+    reproduced: bool = False
+    patch_applied: bool = False
+    tokens: int = 0
+    cost_usd: float = 0.0
+    escalation_reason: str | None = None
+    had_bisection_prior: bool = False
     error: str | None = None
 
 
@@ -40,6 +47,34 @@ class EvalReport(BaseModel):
     escalated: int
     crashed: int
     median_time_s: float
+
+
+def _extract_reproduced(outcome: RunOutcome) -> bool:
+    if outcome.status == "draft_pr":
+        return True
+    if outcome.report is not None:
+        repro = outcome.report.get("repro")
+        if isinstance(repro, dict):
+            return bool(repro.get("reproduced"))
+    return outcome.escalation_reason not in {"no_repro", "likely_duplicate"}
+
+
+def _extract_patch_applied(outcome: RunOutcome) -> bool:
+    if outcome.selected_patch is not None:
+        return True
+    if outcome.report is not None:
+        candidates = outcome.report.get("candidates")
+        if isinstance(candidates, list):
+            return len(candidates) > 0
+    return False
+
+
+def _extract_bisection_prior(outcome: RunOutcome) -> bool:
+    if outcome.report is not None:
+        bisection = outcome.report.get("bisection")
+        if isinstance(bisection, dict):
+            return bool(bisection.get("conclusive"))
+    return False
 
 
 def run_slice(instances: list[Instance], run_one: RunOne, scorer: Scorer) -> EvalReport:
@@ -57,7 +92,13 @@ def run_slice(instances: list[Instance], run_one: RunOne, scorer: Scorer) -> Eva
                     status=outcome.status,
                     confidence=outcome.confidence,
                     resolved=resolved,
+                    reproduced=_extract_reproduced(outcome),
+                    patch_applied=_extract_patch_applied(outcome),
                     duration_s=duration,
+                    tokens=outcome.total_tokens,
+                    cost_usd=outcome.cost_usd,
+                    escalation_reason=outcome.escalation_reason,
+                    had_bisection_prior=_extract_bisection_prior(outcome),
                 )
             )
         except Exception as exc:
@@ -68,10 +109,25 @@ def run_slice(instances: list[Instance], run_one: RunOne, scorer: Scorer) -> Eva
                     confidence=None,
                     resolved=False,
                     duration_s=time.monotonic() - started,
+                    escalation_reason="crashed",
                     error=repr(exc),
                 )
             )
     return _summarize(results)
+
+
+def write_results_jsonl(results: list[EvalResult], path: str | Path) -> None:
+    """Persist per-instance eval results as JSONL (one JSON object per line)."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines = [r.model_dump_json() for r in results]
+    target.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+
+def load_results_jsonl(path: str | Path) -> list[EvalResult]:
+    """Load per-instance eval results from a JSONL file."""
+    raw_lines = Path(path).read_text(encoding="utf-8").splitlines()
+    return [EvalResult.model_validate_json(line) for line in raw_lines if line.strip()]
 
 
 def _summarize(results: list[EvalResult]) -> EvalReport:

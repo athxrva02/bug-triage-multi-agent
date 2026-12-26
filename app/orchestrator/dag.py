@@ -38,6 +38,7 @@ from app.agents.types import (
 from app.orchestrator.confidence import GateConfig, GateDecision, Signals, evaluate
 from app.orchestrator.escalation import build_escalation_report
 from app.orchestrator.store import AgentEvent, Store
+from app.providers.usage import UsageTracker, active_usage_scope
 from app.sandbox.interface import Sandbox
 from app.vcs.publisher import DraftPR, PullRequestPublisher
 
@@ -60,6 +61,8 @@ class RunOutcome(BaseModel):
     selected_patch: Candidate | None = None
     draft_pr: DraftPR | None = None
     report: dict[str, object] | None = None
+    total_tokens: int = 0
+    cost_usd: float = 0.0
 
 
 class Orchestrator:
@@ -84,8 +87,26 @@ class Orchestrator:
         self._gate_config = gate_config
         self._max_repro_attempts = max_repro_attempts
 
-    def run(self, report: BugReport) -> RunOutcome:
-        run_id = self._store.create_run(report)
+    def run(self, report: BugReport, *, run_id: str | None = None) -> RunOutcome:
+        if run_id is None:
+            run_id = self._store.create_run(report)
+        elif hasattr(self._store, "set_status"):
+            self._store.set_status(run_id, "running")
+        run_usage = UsageTracker()
+        try:
+            with active_usage_scope(run_usage):
+                outcome = self._run_body(run_id, report)
+        except Exception:
+            self._store.finish_run(run_id, "failed", None)
+            raise
+        return outcome.model_copy(
+            update={
+                "total_tokens": run_usage.total_tokens,
+                "cost_usd": round(run_usage.cost_usd, 6),
+            }
+        )
+
+    def _run_body(self, run_id: str, report: BugReport) -> RunOutcome:
 
         # --- Triage --------------------------------------------------------
         triage = cast(
@@ -210,17 +231,24 @@ class Orchestrator:
         self._store.record_event(AgentEvent(run_id=run_id, agent="reproduction", phase="enter"))
         started = time.monotonic()
         repro: Repro | None = None
-        for _attempt in range(self._max_repro_attempts):
-            repro = self._agents.reproduction.reproduce(report, sandbox)
-            if repro.reproduced:
-                break
+        node_usage = UsageTracker()
+        with active_usage_scope(node_usage):
+            for _attempt in range(self._max_repro_attempts):
+                repro = self._agents.reproduction.reproduce(report, sandbox)
+                if repro.reproduced:
+                    break
+        signals: dict[str, object] = {"reproduce_rate": repro.reproduce_rate if repro else 0.0}
+        if node_usage.records:
+            signals["usage"] = node_usage.summary()
         self._store.record_event(
             AgentEvent(
                 run_id=run_id,
                 agent="reproduction",
                 phase="exit",
                 outputs=(repro.model_dump() if repro else {}),
-                signals={"reproduce_rate": repro.reproduce_rate if repro else 0.0},
+                signals=signals,
+                model=node_usage.primary_model,
+                tokens=node_usage.total_tokens if node_usage.records else None,
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
         )
@@ -273,14 +301,22 @@ class Orchestrator:
     def _node(self, run_id: str, agent: str, fn: Callable[[], object]) -> object:
         self._store.record_event(AgentEvent(run_id=run_id, agent=agent, phase="enter"))
         started = time.monotonic()
-        result = fn()
+        node_usage = UsageTracker()
+        with active_usage_scope(node_usage):
+            result = fn()
         outputs = result.model_dump() if isinstance(result, BaseModel) else {}
+        signals: dict[str, object] = {}
+        if node_usage.records:
+            signals["usage"] = node_usage.summary()
         self._store.record_event(
             AgentEvent(
                 run_id=run_id,
                 agent=agent,
                 phase="exit",
                 outputs=outputs,
+                signals=signals,
+                model=node_usage.primary_model,
+                tokens=node_usage.total_tokens if node_usage.records else None,
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
         )
